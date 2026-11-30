@@ -37,6 +37,7 @@ Then use `backbone=effnet_b0` in a config or grid; the benchmark and edge metric
 | module (`src/eo_edge_zoo/`) | role |
 |---|---|
 | `tasks/` | `Task` / `ClassificationTask`, registry (`get_task`), `EuroSAT` |
+| `tracking.py` | optional W&B mirror: `start` (before training), `lightning_logger` (FT curves), `finish` (summary) |
 | `config.py` | `RunConfig`, `Mode` / `Init` / `Aug` enums, `load_config`, `config_hash` |
 | `bands.py`, `data.py` | Sentinel-2 band order; stratified label subsets (same subset for every model at a given fraction and seed), batching |
 | `models.py` | `Backbone` registry, `build()` per init and task, GPU preprocessing + D4 augmentation |

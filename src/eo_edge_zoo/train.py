@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from . import data as bd
 from . import models as bm
-from . import setup_logging
+from . import setup_logging, tracking
 from .checkpoint import save_checkpoint
 from .config import Aug, Mode, RunConfig, config_hash, load_config
 from .data import Data
@@ -123,15 +123,17 @@ def _loader(x: torch.Tensor, y: torch.Tensor, batch_size: int, train: bool, num_
 
 
 def _loggers(cfg: RunConfig) -> list | bool:
-    """FT curves (train_loss, lr per step; val acc if val_every) under out_dir/{runs,tb}/<hash>."""
-    if not cfg.curves:
-        return False
-    from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
-    run_id = config_hash(cfg)
-    loggers = [CSVLogger(cfg.out_dir, name="runs", version=run_id)]
-    if cfg.tensorboard:
-        loggers.append(TensorBoardLogger(cfg.out_dir, name="tb", version=run_id))
-    return loggers
+    """FT curves (train_loss, lr per step; val acc if val_every) -> out_dir/{runs,tb}/<hash> and/or W&B."""
+    loggers = []
+    if cfg.curves:
+        from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
+        run_id = config_hash(cfg)
+        loggers.append(CSVLogger(cfg.out_dir, name="runs", version=run_id))
+        if cfg.tensorboard:
+            loggers.append(TensorBoardLogger(cfg.out_dir, name="tb", version=run_id))
+    if cfg.wandb:
+        loggers.append(tracking.lightning_logger())
+    return loggers or False
 
 
 def run_ft(cfg: RunConfig, data: Data) -> FTMetrics:
@@ -173,9 +175,17 @@ def run(cfg: RunConfig, data: Data | None = None) -> ResultRow:
     L.seed_everything(cfg.seed, workers=True, verbose=False)
     if cfg.save_ckpt and cfg.mode is Mode.LP:
         log.warning("save_ckpt ignored for LP (no fine-tuned weights)")
-    data = data or get_task(cfg.task).load(cfg.data_root)
-    row = ResultRow.from_run(cfg, RUNNERS[cfg.mode](cfg, data))
-    log_row(cfg.results_csv, row)
+    wandb_run = tracking.start(cfg) if cfg.wandb else None
+    logged = None  # metrics, once in results.csv (source of truth) -> W&B success
+    try:
+        data = data or get_task(cfg.task).load(cfg.data_root)
+        metrics = RUNNERS[cfg.mode](cfg, data)
+        row = ResultRow.from_run(cfg, metrics)
+        log_row(cfg.results_csv, row)
+        logged = metrics
+    finally:
+        if wandb_run is not None:
+            tracking.finish(wandb_run, logged)
     return row
 
 

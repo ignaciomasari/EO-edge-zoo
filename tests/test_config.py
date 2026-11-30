@@ -46,7 +46,7 @@ def test_repo_default_yaml_matches_notebook_recipe():
 def test_hash_ignores_key_order_and_system_fields(tmp_path):
     config_a = load_config(write(tmp_path, "lr: 1.0e-4\nseed: 1\n"))
     config_b = load_config(None, ["seed=1", "lr=1.0e-4", "num_workers=4", "progress=false",
-                           f"out_dir={tmp_path}", "accelerator=cpu"])
+                           f"out_dir={tmp_path}", "accelerator=cpu", "wandb=true", "wandb_project=other"])
     assert config_hash(config_a) == config_hash(config_b)
 
 

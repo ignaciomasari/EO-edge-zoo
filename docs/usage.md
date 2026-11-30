@@ -74,6 +74,22 @@ logits = ckpt.model(prep(x_int16, ckpt.spec, False, ckpt.recipe["img_size"]))
 ckpt.metrics["top1_test"]                                         # accuracy as logged
 ```
 
+## Experiment tracking (W&B, optional)
+
+`results.csv` is the source of truth: resume, tuning and analysis read only it. With `wandb=true`, each run is also mirrored to Weights & Biases:
+- run name = config hash (same id as `results.csv`), job type = `ft` / `lp`, tags = task, backbone, init, mode;
+- config = the recipe + `config_hash`;
+- fine-tune curves (train loss, learning rate, val metrics if `val_every > 0`) are streamed during training;
+- final metrics (`top1_val`, `top1_test`, ...) go to the run summary.
+
+```bash
+pip install -e ".[track]" && wandb login
+python -m eo_edge_zoo.grid configs/grid.yaml --set wandb=true wandb_project=eo-edge-zoo
+WANDB_MODE=offline python -m eo_edge_zoo.train --set wandb=true   # no network: logs under out_dir/wandb, `wandb sync` later
+```
+
+The W&B run starts before training, so a missing login fails immediately rather than after training. A run that raises an error, or whose row doesn't reach `results.csv`, is marked failed in W&B. A run killed by the grid's timeout can't close its W&B run, so W&B marks it crashed later. Retries of the same config share a W&B group (the hash). An error while closing the W&B run is logged and never fails the run. `wandb` and `wandb_project` are not part of the config hash, and wandb is never imported when `wandb=false`. On a cluster without a browser, set `WANDB_API_KEY` in the environment instead of `wandb login`.
+
 ## Tuning recipes on validation data
 
 ```bash

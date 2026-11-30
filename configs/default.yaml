@@ -42,3 +42,5 @@ progress: true
 curves: true            # FT: out_dir/runs/<hash>/metrics.csv
 tensorboard: false      # FT: + out_dir/tb/<hash> (needs tensorboard)
 save_ckpt: false        # FT: weights -> out_dir/ckpt/<hash>.pt (needed for ONNX / INT8 export; ~100 MB for RN50)
+wandb: false            # mirror run to W&B (pip install .[track]; WANDB_MODE=offline w/o network)
+wandb_project: eo-edge-zoo
