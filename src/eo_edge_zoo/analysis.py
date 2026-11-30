@@ -150,9 +150,11 @@ def plot_pareto(agg: pd.DataFrame, split_by: Sequence[str] = (), x: str = "infer
     maximize_x=False."""
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import NullFormatter, StrMethodFormatter
 
     colour_of = dict(zip(sorted(agg.backbone.unique()), plt.cm.tab10.colors, strict=False))  # palette longer
-    marker_of = dict(zip(sorted(agg.init.unique()), "os^DvP", strict=False))
+    marker_of = dict(zip(sorted(agg.init.unique()), "s^DvPX", strict=False))  # no "o": FT/LP legend
     fracs, groups = sorted(agg.frac.unique()), variants(agg, list(split_by))
     fig, axs = plt.subplots(len(groups), len(fracs), figsize=(5.5 * len(fracs), 4.5 * len(groups)),
                             sharex=True, squeeze=False)
@@ -172,10 +174,13 @@ def plot_pareto(agg: pd.DataFrame, split_by: Sequence[str] = (), x: str = "infer
                 ax.plot(frontier[x], 100 * frontier.top1, "k--", lw=1, zorder=0)
             ax.set_xscale("log")
             ax.grid(alpha=0.3)
+            lo, hi = points[x].min(), points[x].max()
+            ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))  # 1, 2, 3 ms; not 10^0, 2x10^0
+            ax.xaxis.set_minor_formatter(StrMethodFormatter("{x:g}") if hi < 10 * lo else NullFormatter())
             ax.set_xlabel(xlabel)
             ax.set_title(f"{100 * frac:g}% labels" + (f" | {title}" if title else ""))
         ax_row[0].set_ylabel(ylabel)
-    handles = [Line2D([], [], color=colour, marker="o", ls="", label=backbone) for backbone, colour in colour_of.items()] + \
+    handles = [Patch(color=colour, label=backbone) for backbone, colour in colour_of.items()] + \
         [Line2D([], [], color="gray", marker=marker, ls="", label=init) for init, marker in marker_of.items()] + \
         [Line2D([], [], color="gray", marker="o", ls="", label="FT"),
          Line2D([], [], color="gray", marker="o", mfc="none", ls="", label="LP")]

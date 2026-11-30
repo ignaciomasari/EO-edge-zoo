@@ -21,27 +21,32 @@ You have a Sentinel-2 classification task with few labels and want to know which
 
 Backbones: ResNet-50, ViT-S/16 and ConvNeXt-T from timm. Inits: ImageNet weights on RGB, ImageNet weights with the stem tiled to all 13 bands, or Sentinel-2 self-supervised weights (SSL4EO-S12 MoCo, from torchgeo).
 
-![Pareto: test top-1 vs inference throughput](assets/pareto.png)
-*Test top-1 vs inference throughput. Filled = fine-tune, hollow = linear probe; dashed = Pareto front of fine-tuned models. Mean ± std over 3 seeds.*
+![Pareto: test top-1 vs estimated Jetson Orin Nano INT8 latency](assets/pareto_orin.png)
+*Test top-1 vs estimated Jetson Orin Nano INT8 latency at batch size 1 (roofline, uncalibrated: [for ranking only](docs/usage.md#jetson-latency-estimate-disclaimer)). Filled = fine-tune, hollow = linear probe; dashed = Pareto front of fine-tuned models. Tuned recipe, mean ± std over 3 seeds.*
+
+![Pareto: test top-1 vs GPU inference throughput](assets/pareto.png)
+*Same results vs GPU inference throughput (batch 64, bf16). The ranking flips: ViT-S is fastest at batch 64 on a datacenter GPU, ResNet-50 at batch 1 on the edge estimate.*
 
 Test top-1 (%), mean ± std over 3 seeds; fine-tuning with each pair's tuned recipe:
 
-| backbone | init | FT 1 % | FT 10 % | FT 100 % | LP 1 % | LP 10 % | LP 100 % | infer img/s |
-|---|---|---|---|---|---|---|---|---|
-| ConvNeXt-T | ImageNet RGB | **93.8 ± 1.0** | 97.9 ± 0.1 | 99.2 ± 0.1 | 85.3 ± 1.0 | 93.3 ± 0.2 | 95.8 ± 0.1 | 3.5k |
-| ConvNeXt-T | ImageNet 13-band | 92.6 ± 0.8 | 97.8 ± 0.1 | 99.3 ± 0.1 | 81.6 ± 0.5 | 91.8 ± 0.3 | 95.1 ± 0.1 | 3.4k |
-| ResNet-50 | ImageNet RGB | 91.0 ± 0.5 | 97.7 ± 0.2 | 99.2 ± 0.1 | 78.7 ± 2.1 | 91.6 ± 0.2 | 95.2 ± 0.0 | 6.8k |
-| ResNet-50 | S2 SSL | 92.6 ± 1.5 | **98.4 ± 0.1** | **99.4 ± 0.0** | **91.5 ± 1.4** | **96.8 ± 0.2** | **98.5 ± 0.0** | 6.0k |
-| ViT-S/16 | ImageNet RGB | 91.4 ± 0.2 | 97.7 ± 0.0 | 99.1 ± 0.0 | 84.3 ± 2.2 | 93.1 ± 0.1 | 95.9 ± 0.0 | **8.2k** |
-| ViT-S/16 | S2 SSL | 92.6 ± 0.9 | 97.6 ± 0.2 | 98.8 ± 0.1 | 91.1 ± 1.6 | 96.3 ± 0.2 | 97.9 ± 0.0 | 7.6k |
+| backbone | init | FT 1 % | FT 10 % | FT 100 % | LP 1 % | LP 10 % | LP 100 % | GPU img/s | est. Orin INT8 ms | CPU ms |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ConvNeXt-T | ImageNet RGB | **93.8 ± 1.0** | 97.9 ± 0.1 | 99.2 ± 0.0 | 85.3 ± 1.0 | 93.3 ± 0.2 | 95.8 ± 0.1 | 3.5k | 3.2 | 46 |
+| ConvNeXt-T | ImageNet 13-band | 92.6 ± 0.8 | 97.8 ± 0.1 | 99.3 ± 0.1 | 81.6 ± 0.5 | 91.8 ± 0.3 | 95.1 ± 0.1 | 3.4k | 3.2 | 47 |
+| ResNet-50 | ImageNet RGB | 91.0 ± 0.5 | 97.7 ± 0.2 | 99.1 ± 0.1 | 78.7 ± 2.1 | 91.6 ± 0.2 | 95.2 ± 0.0 | 6.8k | **1.0** | **32** |
+| ResNet-50 | S2 SSL | 92.6 ± 1.5 | **98.4 ± 0.1** | **99.4 ± 0.0** | **91.5 ± 1.4** | **96.8 ± 0.2** | **98.5 ± 0.0** | 6.0k | 1.1 | 35 |
+| ViT-S/16 | ImageNet RGB | 91.4 ± 0.2 | 97.7 ± 0.0 | 99.1 ± 0.0 | 84.3 ± 2.2 | 93.1 ± 0.1 | 95.9 ± 0.0 | **8.2k** | 2.2 | 42 |
+| ViT-S/16 | S2 SSL | 92.6 ± 0.9 | 97.6 ± 0.2 | 98.8 ± 0.1 | 91.1 ± 1.6 | 96.3 ± 0.2 | 97.9 ± 0.0 | 7.6k | 2.2 | 44 |
 
 What it showed:
+- **For the edge, ResNet-50 with Sentinel-2 SSL weights is the pick:** it is the only fine-tuned model on the latency Pareto front at 10 % and 100 % labels (most accurate and ~2–3× faster than ViT-S and ConvNeXt-T by the estimate). At 1 % labels ConvNeXt-T is 1.2 pp higher, within seed noise, at ~3× the latency.
+- **Batch size changes the speed ranking:** ViT-S has the highest GPU throughput at batch 64 but at batch 1 it is slower than ResNet-50: ~2× by the Orin estimate and ~1.3× measured on CPU. At batch 1, per-layer overhead and memory traffic matter more than raw MACs.
 - **For a frozen backbone, use Sentinel-2 SSL weights:** +12.8 pp (ResNet-50) and +6.8 pp (ViT-S) over ImageNet with a linear probe at 1 % labels.
 - **When fine-tuning, the init matters much less:** within ~1.6 pp. ResNet-50 S2 SSL is best at 10–100 % labels, and ViT-S ImageNet is the fast option.
 - **13 bands into ImageNet weights doesn't help;** the gain comes from in-domain pretraining.
 - **A shared recipe can mislead:** ViT-S S2 SSL needed a 4× lower learning rate, which moved it from 1.1 pp behind to level at 10 % labels. A recipe tuned at 10 % labels doesn't always carry over to 1 %.
 
-Caveats: 3 seeds, so differences under ~1.5 pp at 1 % labels are noise; pretraining sources differ across backbones; EuroSAT is near its ceiling with full labels. Throughput: synthetic batch of 64 at 224 px, bf16. The full analysis is in `notebooks/eurosat_bakeoff.ipynb`.
+Caveats: 3 seeds, so differences under ~1.5 pp at 1 % labels are noise; pretraining sources differ across backbones; EuroSAT is near its ceiling with full labels. GPU throughput: synthetic batch of 64 at 224 px, bf16. Edge columns at batch 1, 224 px: est. Orin INT8 = roofline estimate, not a measurement; CPU = FP32 ONNX Runtime, 1 thread, AMD EPYC (Genoa). The full analysis is in `notebooks/eurosat_bakeoff.ipynb`.
 
 ## Quickstart
 
