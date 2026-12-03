@@ -3,7 +3,7 @@ import torch
 
 from eo_edge_zoo.bench import imgs_per_s, main
 
-TINY = dict(bs=2, img=16, warmup=1, iters=2, device="cpu")
+TINY = dict(bs=2, img_size=16, warmup=1, iters=2, device="cpu")
 
 
 def tiny_model(in_chans):

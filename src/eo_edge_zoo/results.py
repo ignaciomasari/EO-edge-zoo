@@ -1,4 +1,7 @@
-"""Append-only results CSV with fixed schema (LP + FT rows share header; n/a cols = NaN)."""
+"""Append-only results CSV with a fixed schema.
+
+LP and FT rows share one header; columns that do not apply to a mode are NaN.
+"""
 import dataclasses
 import json
 import logging
@@ -19,7 +22,7 @@ log = logging.getLogger(__name__)
 
 @dataclass(kw_only=True)
 class Metrics:
-    """Runner output common to LP + FT."""
+    """Runner output common to LP and FT."""
     n_train: int
     top1_val: float
     top1_test: float
@@ -27,7 +30,7 @@ class Metrics:
 
 @dataclass(kw_only=True)
 class LPMetrics(Metrics):
-    lp_wd: float  # best on val
+    lp_wd: float  # weight decay picked on val
 
 
 @dataclass(kw_only=True)
@@ -35,12 +38,12 @@ class FTMetrics(Metrics):
     steps: int
     final_loss: float
     train_time_s: float
-    train_peak_mem_MB: float  # NaN off-GPU
+    train_peak_mem_MB: float  # NaN when not trained on GPU
 
 
 @dataclass(kw_only=True)
 class ResultRow:
-    """One CSV row. Field order = CSV header: never reorder (other header -> file moved to .bak)."""
+    """One CSV row. Field order is the CSV header: never reorder, or existing files get moved to .bak."""
     backbone: str
     init: str
     mode: str
@@ -51,11 +54,11 @@ class ResultRow:
     top1_val: float
     top1_test: float
     lp_wd: float = NAN              # LP only
-    steps: float = NAN              # FT only (NaN for LP -> float)
+    steps: float = NAN              # FT only; float so LP rows can hold NaN
     final_loss: float = NAN
     train_time_s: float = NAN
     train_peak_mem_MB: float = NAN
-    config_hash: str                # recipe id
+    config_hash: str                # recipe id (hash of `config`)
     config: str                     # recipe JSON
 
     @classmethod
@@ -70,30 +73,34 @@ KEY = RESULT_COLS[:5]  # backbone, init, mode, frac, seed
 
 
 def _ensure_schema(path: str) -> bool:
-    """Other header (old/corrupt) -> moved to .bak. True if file exists with RESULT_COLS."""
+    """True if `path` exists with header RESULT_COLS. A file with another (old/corrupt) header is moved to .bak."""
     if not os.path.isfile(path):
         return False
     with open(path) as file:
         header = file.readline().strip().split(",")
     if header != RESULT_COLS:
         os.replace(path, path + ".bak")
-        log.warning("schema mismatch -> moved to %s.bak", path)
+        log.warning("schema mismatch: moved to %s.bak", path)
         return False
     return True
 
 
 def read_results(path: str) -> pd.DataFrame | None:
-    """DataFrame or None (missing / moved to .bak). Re-runs (same config_hash, e.g. for a checkpoint) -> last row
-    kept; rows w/o hash (notebook) all kept."""
+    """Results as a DataFrame, or None if the file is missing or was moved to .bak.
+
+    Re-runs (same config_hash, e.g. to save a checkpoint) keep only the last row. Rows without a hash
+    (legacy rows logged directly by the notebook) are all kept.
+    """
     if not _ensure_schema(path):
         return None
-    df = pd.read_csv(path, dtype={"config_hash": str})  # else all-digit hashes -> int, leading zeros lost
+    df = pd.read_csv(path, dtype={"config_hash": str})  # else all-digit hashes parse as int and lose leading zeros
     rerun = df.config_hash.notna() & df.config_hash.duplicated(keep="last")
     return df[~rerun].reset_index(drop=True)
 
 
 def log_row(path: str, row: ResultRow | Mapping[str, Any]) -> None:
-    """Append row (partial mapping ok: missing cols NaN); file with other header moved to .bak first."""
+    """Append one row; a partial mapping is fine (missing columns become NaN). A file with another header is moved
+    to .bak first."""
     if isinstance(row, ResultRow):
         row = dataclasses.asdict(row)
     if unknown := set(row) - set(RESULT_COLS):
@@ -115,6 +122,6 @@ def done_keys(path: str) -> set[tuple]:
 
 
 def done_hashes(path: str) -> set[str]:
-    """config_hash of finished runs (rows w/o hash, e.g. notebook, ignored)."""
+    """config_hash of finished runs; legacy notebook rows without a hash are ignored."""
     df = read_results(path)
     return set() if df is None else set(df.config_hash.dropna())

@@ -1,4 +1,7 @@
-"""One run (FT via Lightning | LP) -> results row: `python -m eo_edge_zoo.train --set mode=lp backbone=vit_s16 seed=1`."""
+"""Train and evaluate one run (FT via Lightning, or LP) and log its results row.
+
+`python -m eo_edge_zoo.train --set mode=lp backbone=vit_s16 seed=1`
+"""
 import argparse
 import dataclasses
 import logging
@@ -14,30 +17,28 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from . import data as bd
-from . import models as bm
-from . import setup_logging, tracking
+from . import models, setup_logging, tracking
 from .checkpoint import save_checkpoint
 from .config import Aug, Mode, RunConfig, config_hash, load_config
-from .data import Data
-from .lp import run_lp
+from .data import EVAL_BS, Data, train_subset
+from .linear_probe import run_lp
 from .results import FTMetrics, Metrics, ResultRow, log_row
 from .tasks import Task, get_task
 
-log = logging.getLogger("eo_edge_zoo.train")  # not __name__: "__main__" under `python -m`
-# data = in-RAM int16 tensors, prep on GPU -> workers not needed
+log = logging.getLogger("eo_edge_zoo.train")  # not __name__, which is "__main__" under `python -m`
+# Data is in-RAM int16 tensors and preprocessing runs on GPU, so loader workers would not help.
 warnings.filterwarnings("ignore", ".*does not have many workers.*")
 
 
-def lr_lambda(step: int, warm: int, total: int) -> float:
-    """LR multiplier: linear warmup (warm steps) -> cosine to 0 at total."""
-    if step < warm:
-        return (step + 1) / warm
-    return 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm)))
+def lr_lambda(step: int, warmup_steps: int, total: int) -> float:
+    """LR multiplier: linear warmup over `warmup_steps` steps, then cosine decay to 0 at step `total`."""
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    return 0.5 * (1 + math.cos(math.pi * (step - warmup_steps) / max(1, total - warmup_steps)))
 
 
 def param_groups(model: nn.Module, wd: float) -> list[dict[str, Any]]:
-    """AdamW groups: no wd on norm/bias/1-d params, pos_embed, cls_token."""
+    """AdamW param groups: weight decay `wd` except on norm/bias (1-d) params, pos_embed and cls_token."""
     decay, no_decay = [], []
     for name, param in model.named_parameters():
         skip = param.ndim <= 1 or name.endswith((".bias", "pos_embed", "cls_token"))
@@ -46,9 +47,9 @@ def param_groups(model: nn.Module, wd: float) -> list[dict[str, Any]]:
 
 
 class FTModule(L.LightningModule):
-    """Full FT; prep + D4 aug on GPU after batch transfer; eval metrics from task."""
+    """Full fine-tune. Preprocessing and D4 aug run on GPU after batch transfer; eval metrics come from the task."""
 
-    def __init__(self, model: nn.Module, spec: bm.InputSpec, cfg: RunConfig, total_steps: int, task: Task):
+    def __init__(self, model: nn.Module, spec: models.InputSpec, cfg: RunConfig, total_steps: int, task: Task):
         super().__init__()
         self.model, self.spec, self.cfg, self.total_steps, self.task = model, spec, cfg, total_steps, task
         self.criterion = nn.CrossEntropyLoss(label_smoothing=cfg.label_smooth)
@@ -58,7 +59,7 @@ class FTModule(L.LightningModule):
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
 
-    def on_train_start(self):  # time train loop only (as notebook), not setup/teardown
+    def on_train_start(self):  # time only the train loop, not setup/teardown (same as eurosat_bakeoff.ipynb)
         self._sync()
         self._start_time = time.perf_counter()
 
@@ -73,7 +74,7 @@ class FTModule(L.LightningModule):
         x, y = batch
         self.spec.to(self.device)
         aug = self.trainer.training and self.cfg.aug is Aug.D4
-        return bm.prep(x, self.spec, aug, self.cfg.img_size), y
+        return models.preprocess(x, self.spec, aug, self.cfg.img_size), y
 
     def training_step(self, batch, _):
         x, y = batch
@@ -111,7 +112,7 @@ class FTModule(L.LightningModule):
         optimizer = torch.optim.AdamW(param_groups(self.model, cfg.wd), lr=cfg.lr)
         warmup_steps = max(1, int(cfg.warmup_frac * self.total_steps))
         scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, partial(lr_lambda, warm=warmup_steps, total=self.total_steps))
+            optimizer, partial(lr_lambda, warmup_steps=warmup_steps, total=self.total_steps))
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
 
 
@@ -123,7 +124,7 @@ def _loader(x: torch.Tensor, y: torch.Tensor, batch_size: int, train: bool, num_
 
 
 def _loggers(cfg: RunConfig) -> list | bool:
-    """FT curves (train_loss, lr per step; val acc if val_every) -> out_dir/{runs,tb}/<hash> and/or W&B."""
+    """FT curve loggers (per-step train_loss and lr; val acc if val_every) for out_dir/{runs,tb}/<hash> and/or W&B."""
     loggers = []
     if cfg.curves:
         from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
@@ -137,10 +138,10 @@ def _loggers(cfg: RunConfig) -> list | bool:
 
 
 def run_ft(cfg: RunConfig, data: Data) -> FTMetrics:
-    torch.backends.cudnn.benchmark = True  # as notebook
+    torch.backends.cudnn.benchmark = True  # faster but not bit-exact; same as eurosat_bakeoff.ipynb
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-    model, spec = bm.build_from(cfg, data["train"][0])
-    _, x, y = bd.train_subset(data, cfg)
+    model, spec = models.build_from(cfg, data["train"][0])
+    _, x, y = train_subset(data, cfg)
     steps_per_epoch = max(1, len(y) // cfg.bs)
     module = FTModule(model, spec, cfg, steps_per_epoch * cfg.max_epochs, get_task(cfg.task))
     loggers = _loggers(cfg)
@@ -152,12 +153,12 @@ def run_ft(cfg: RunConfig, data: Data) -> FTMetrics:
     on_cuda = trainer.strategy.root_device.type == "cuda"
     if on_cuda:
         torch.cuda.reset_peak_memory_stats()
-    val_loader = _loader(*data["val"], bd.EVAL_BS, False, cfg.num_workers) if cfg.val_every > 0 else None
+    val_loader = _loader(*data["val"], EVAL_BS, False, cfg.num_workers) if cfg.val_every > 0 else None
     trainer.fit(module, _loader(x, y, cfg.bs, True, cfg.num_workers), val_loader)
     peak_mem_mb = torch.cuda.max_memory_allocated() / 2**20 if on_cuda else float("nan")
 
-    def score(split: str, evaluate: Callable) -> float:  # evaluate: trainer.validate | trainer.test
-        loader = _loader(*data[split], bd.EVAL_BS, False, cfg.num_workers)
+    def score(split: str, evaluate: Callable) -> float:  # evaluate: trainer.validate or trainer.test
+        loader = _loader(*data[split], EVAL_BS, False, cfg.num_workers)
         return evaluate(module, loader, verbose=False)[0][f"{split}_{module.task.primary_metric}"]
     metrics = FTMetrics(n_train=len(y), top1_val=score("val", trainer.validate), top1_test=score("test", trainer.test),
                         steps=trainer.global_step, final_loss=float(module.last_loss),
@@ -171,12 +172,15 @@ RUNNERS: dict[Mode, Callable[[RunConfig, Data], Metrics]] = {Mode.FT: run_ft, Mo
 
 
 def run(cfg: RunConfig, data: Data | None = None) -> ResultRow:
-    """One run -> results row, appended to cfg.results_csv. data: {split: (x int16, y)} or task.load()."""
+    """Run one config and append its results row to cfg.results_csv.
+
+    data: {split: (x int16, y)}; loaded via task.load() when None.
+    """
     L.seed_everything(cfg.seed, workers=True, verbose=False)
     if cfg.save_ckpt and cfg.mode is Mode.LP:
         log.warning("save_ckpt ignored for LP (no fine-tuned weights)")
     wandb_run = tracking.start(cfg) if cfg.wandb else None
-    logged = None  # metrics, once in results.csv (source of truth) -> W&B success
+    logged = None  # set only once the row is in results.csv (source of truth); W&B then marks the run ok
     try:
         data = data or get_task(cfg.task).load(cfg.data_root)
         metrics = RUNNERS[cfg.mode](cfg, data)
@@ -191,7 +195,7 @@ def run(cfg: RunConfig, data: Data | None = None) -> ResultRow:
 
 def main(argv: Sequence[str] | None = None, data: Data | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", help="YAML (default: built-in = configs/default.yaml)")
+    parser.add_argument("--config", help="YAML (default: built-in defaults, same as configs/default.yaml)")
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL", help="config overrides")
     args = parser.parse_args(argv)
     setup_logging()

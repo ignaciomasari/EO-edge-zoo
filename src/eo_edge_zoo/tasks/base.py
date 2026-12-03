@@ -1,4 +1,4 @@
-"""Task interface. Light module: torch only imported inside methods."""
+"""Task interface. Kept light to import: torch is only imported inside methods."""
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -14,17 +14,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Task(ABC):
-    primary_metric: ClassVar[str]           # metrics() key -> top1_val/top1_test cols, val model selection
+    primary_metric: ClassVar[str]           # metrics() key stored as top1_val/top1_test; also picks the model on val
     name: str
     num_classes: int                        # head size
     bands: tuple[str, ...]                  # channel order of load()'s x
     splits: tuple[str, ...] = ("train", "val", "test")
-    rgb_dn_max: float = 3000.0              # DN -> [0,1] for RGB/ImageNet input (S2 L1C default)
-    reflectance_scale: float = 10_000.0     # DN -> reflectance for S2 SSL weights (S2 L1C default)
+    rgb_dn_max: float = 3000.0              # divisor mapping DN to [0,1] for RGB ImageNet input (S2 L1C default)
+    reflectance_scale: float = 10_000.0     # divisor mapping DN to reflectance for S2 SSL weights (S2 L1C default)
 
     @abstractmethod
     def load(self, root: str, num_workers: int = 4) -> "Data":
-        """{split: (x int16 [N,C,H,W] in `bands` order, y)}; downloads + caches under root."""
+        """Return {split: (x int16 [N,C,H,W] in `bands` order, y)}; downloads and caches under root."""
 
     @abstractmethod
     def metrics(self, preds: "torch.Tensor", targets: "torch.Tensor") -> dict[str, float]:
@@ -35,7 +35,7 @@ class Task(ABC):
         return self.metrics(preds, targets)[self.primary_metric]
 
     def input_idx(self, init: Init | str) -> list[int]:
-        """Channels of x fed to the model for init: RGB -> B4,B3,B2; 13ch -> all (own order); S2 SSL -> SSL4EO order."""
+        """Channels of x fed to the model: B4,B3,B2 for RGB; all in task order for 13ch; SSL4EO order for S2 SSL."""
         init = Init(init)
         if init is Init.IMAGENET_RGB:
             return band_index(self.bands, RGB)
@@ -53,5 +53,5 @@ class ClassificationTask(Task):
     primary_metric: ClassVar[str] = "top1"
 
     def metrics(self, preds: "torch.Tensor", targets: "torch.Tensor") -> dict[str, float]:
-        """preds = class ids. Empty split -> 0.0."""
+        """preds are class ids. An empty split scores 0.0."""
         return {"top1": (preds == targets).sum().item() / max(1, len(targets))}

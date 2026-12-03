@@ -1,8 +1,8 @@
-"""Grid launcher: one subprocess per run, skip finished (config_hash in results), failures logged + skipped.
+"""Grid launcher: one subprocess per run; finished runs (config_hash in results) are skipped, failures logged.
 
 `python -m eo_edge_zoo.grid configs/grid.yaml [--set epochs=2] [--dry-run]`
-grid.yaml: base (config path, rel. to grid file), set (fixed overrides), grid (key -> list; cartesian product),
-rules (optional [{when: {backbone: .., init: ..}, set: {..}}] -> overrides for matching runs, e.g. tuned recipes).
+grid.yaml: base (config path, relative to the grid file), set (fixed overrides), grid (key -> list; cartesian product),
+rules (optional [{when: {backbone: .., init: ..}, set: {..}}]: extra overrides for matching runs, e.g. tuned recipes).
 """
 import argparse
 import itertools
@@ -26,10 +26,10 @@ from .config import RunConfig, config_hash, load_config
 from .models import available
 from .results import KEY, append_csv, done_hashes
 
-SRC_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # src/: PYTHONPATH of children
+SRC_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # src/, put on the children's PYTHONPATH
 REPO_ROOT = os.path.dirname(SRC_ROOT)  # configs/ live here
 TRAIN_CMD = [sys.executable, "-m", "eo_edge_zoo.train"]
-log = logging.getLogger("eo_edge_zoo.grid")  # not __name__: "__main__" under `python -m`
+log = logging.getLogger("eo_edge_zoo.grid")  # not __name__, which is "__main__" under `python -m`
 
 
 @dataclass
@@ -40,13 +40,13 @@ class Run:
     run_id: str  # config_hash
 
 
-def plain(value: Any) -> Any:
-    """Enum -> its value (YAML-safe)."""
+def to_plain(value: Any) -> Any:
+    """Unwrap an Enum to its value so yaml.safe_dump accepts it."""
     return value.value if isinstance(value, Enum) else value
 
 
 def _override(key: str, value: Any) -> str:
-    """-> "key=value" that load_config parses back to value (str raw, rest JSON ⊂ YAML)."""
+    """Format "key=value" so load_config parses it back to `value` (str as-is, the rest as JSON, which is YAML)."""
     return f"{key}={value if isinstance(value, str) else json.dumps(value)}"
 
 
@@ -64,7 +64,7 @@ class Rule:
 
 @dataclass
 class GridSpec:
-    """Grid YAML: base (config path, abs after load), set (fixed overrides), grid (key -> values), rules."""
+    """Grid YAML: base (config path, absolute after load), set (fixed overrides), grid (key -> values), rules."""
     base: str
     set: dict[str, Any] = field(default_factory=dict)
     grid: dict[str, list] = field(default_factory=dict)
@@ -82,8 +82,8 @@ class GridSpec:
 
     def dump(self, path: str, header: str = "") -> None:
         spec = dict(base=self.base, set=self.set, grid=self.grid,
-                    rules=[dict(when={k: plain(v) for k, v in rule.when.items()},
-                                set={k: plain(v) for k, v in rule.set.items()}) for rule in self.rules])
+                    rules=[dict(when={k: to_plain(v) for k, v in rule.when.items()},
+                                set={k: to_plain(v) for k, v in rule.set.items()}) for rule in self.rules])
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w") as file:
             file.write(header)
@@ -91,25 +91,25 @@ class GridSpec:
 
     @property
     def swept_keys(self) -> list[str]:
-        """Grid keys that are hparams (not run keys like backbone / seed)."""
+        """Grid keys that are hparams, i.e. not run-identity keys like backbone or seed."""
         return [key for key in self.grid if key not in KEY]
 
     def with_rules(self, rules: Sequence[Rule]) -> "GridSpec":
-        """Copy + rules appended (later wins)."""
+        """Return a copy with `rules` appended (later rules win)."""
         return replace(self, rules=[*self.rules, *rules])
 
     def expand(self, overrides: Sequence[str] = ()) -> list[Run]:
-        """-> [Run] in grid order; unavailable (backbone, init) dropped. Bad keys/values raise here."""
+        """Return runs in grid order, dropping unavailable (backbone, init) pairs. Bad keys/values raise here."""
         fixed = [_override(key, value) for key, value in self.set.items()]
         keys, value_lists = zip(*self.grid.items(), strict=True) if self.grid else ((), ())
         runs = []
-        for combo in itertools.product(*value_lists):
-            grid_overrides = fixed + [_override(key, value) for key, value in zip(keys, combo, strict=True)]
+        for grid_values in itertools.product(*value_lists):
+            grid_overrides = fixed + [_override(key, value) for key, value in zip(keys, grid_values, strict=True)]
             cfg = load_config(self.base, grid_overrides + list(overrides))
             rule_overrides = [_override(key, value) for rule in self.rules if rule.matches(cfg)
                               for key, value in rule.set.items()]
             all_overrides = grid_overrides + rule_overrides + list(overrides)  # later wins: rules > grid, CLI > all
-            cfg = load_config(self.base, all_overrides) if rule_overrides else cfg
+            cfg = load_config(self.base, all_overrides) if rule_overrides else cfg  # reparse only if rules applied
             if available(cfg.backbone, cfg.init):
                 runs.append(Run(self.base, all_overrides, cfg, config_hash(cfg)))
         return runs
@@ -120,7 +120,7 @@ def expand(grid_path: str, overrides: Sequence[str] = ()) -> list[Run]:
 
 
 def child_env() -> dict[str, str]:
-    """os.environ + SRC_ROOT on PYTHONPATH -> `python -m eo_edge_zoo.*` works without install."""
+    """os.environ with SRC_ROOT prepended to PYTHONPATH, so `python -m eo_edge_zoo.*` works without install."""
     return {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [SRC_ROOT, os.environ.get("PYTHONPATH")]))}
 
 
@@ -128,19 +128,23 @@ NEW_OUT, LEGACY_OUT = os.path.join("saved_models", "eo_edge_zoo", "eurosat"), os
 
 
 def legacy_results(results_csv: str) -> str | None:
-    """Pre-rename bake-off results.csv if it exists and new one doesn't (else resume restarts silently)."""
+    """Path of the pre-rename bake-off results.csv if it exists and the new one doesn't.
+
+    Without this warning, resuming after the rename would silently restart every run.
+    """
     old = results_csv.replace(NEW_OUT, LEGACY_OUT)
     return old if old != results_csv and not os.path.isfile(results_csv) and os.path.isfile(old) else None
 
 
 def pending(runs: Sequence[Run]) -> list[Run]:
-    done = {}
+    done = {}  # results_csv -> finished config hashes
     for run in runs:
         if run.cfg.results_csv not in done:
             if old := legacy_results(run.cfg.results_csv):
                 log.warning("no %s but found %s: move %s -> %s to resume", run.cfg.results_csv, old,
                             os.path.dirname(old), os.path.dirname(run.cfg.results_csv))
             done[run.cfg.results_csv] = done_hashes(run.cfg.results_csv)
+    # A finished FT run is redone if save_ckpt is on but its checkpoint is missing.
     missing_ckpt = lambda run: run.cfg.save_ckpt and run.cfg.mode == "ft" and not os.path.isfile(ckpt_path(run.cfg))
     return [run for run in runs if run.run_id not in done[run.cfg.results_csv] or missing_ckpt(run)]
 
@@ -159,16 +163,18 @@ def _log_failure(run: Run, returncode: int, log_path: str, error: str) -> None:
 
 def launch(grid_path: str, overrides: Sequence[str] = (), cmd: Sequence[str] | None = None, dry_run: bool = False,
            timeout_s: float | None = None) -> dict[str, int]:
-    """Run pending grid -> dict(ok, failed, skipped). cmd: child argv prefix (default eo_edge_zoo.train).
-    timeout_s: kill hung run -> failure."""
+    """Run the pending grid runs and return counts dict(ok, failed, skipped).
+
+    cmd: child argv prefix (default: eo_edge_zoo.train). timeout_s: kill a hung run and record it as a failure.
+    """
     runs = expand(grid_path, overrides)
     todo = pending(runs)
     counts = dict(ok=0, failed=0, skipped=len(runs) - len(todo))
     log.info("%d runs, %d to do", len(runs), len(todo))
     env = child_env()
-    for number, run in enumerate(todo, 1):
+    for run_number, run in enumerate(todo, 1):
         cfg = run.cfg
-        label = (f"[{number}/{len(todo)}] {cfg.mode} {cfg.backbone} {cfg.init} "
+        label = (f"[{run_number}/{len(todo)}] {cfg.mode} {cfg.backbone} {cfg.init} "
                  f"frac={cfg.frac} seed={cfg.seed} ({run.run_id})")
         if dry_run:
             log.info(label)
@@ -198,7 +204,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, int]:
     parser.add_argument("grid")
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL", help="overrides for every run")
     parser.add_argument("--dry-run", action="store_true", help="list pending runs only")
-    parser.add_argument("--timeout-h", type=float, help="kill a run after this many hours (-> failures.csv)")
+    parser.add_argument("--timeout-h", type=float, help="kill a run after this many hours (logged to failures.csv)")
     args = parser.parse_args(argv)
     setup_logging()
     counts = launch(args.grid, args.set, dry_run=args.dry_run,

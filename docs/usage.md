@@ -67,19 +67,19 @@ python -m eo_edge_zoo.grid my_export_grid.yaml --set save_ckpt=true   # reruns f
 
 ```python
 from eo_edge_zoo.checkpoint import load_checkpoint
-from eo_edge_zoo.models import prep
+from eo_edge_zoo.models import preprocess
 
 ckpt = load_checkpoint(path)                                      # rebuilds the arch (no download), loads weights
-logits = ckpt.model(prep(x_int16, ckpt.spec, False, ckpt.recipe["img_size"]))
+logits = ckpt.model(preprocess(x_int16, ckpt.spec, False, ckpt.recipe["img_size"]))
 ckpt.metrics["top1_test"]                                         # accuracy as logged
 ```
 
 ## INT8 export and accuracy after quantization
 
 ```bash
-python -m eo_edge_zoo.quant <out_dir>/ckpt                       # every checkpoint -> <out_dir>/quant.csv + <out_dir>/onnx/
-python -m eo_edge_zoo.quant <out_dir>/ckpt --method percentile   # other calibration (minmax | percentile | entropy), kept alongside
-python -m eo_edge_zoo.quant <out_dir>/ckpt --out q.csv --onnx-dir onnx_q/ --threads 4
+python -m eo_edge_zoo.quantize <out_dir>/ckpt                       # every checkpoint -> <out_dir>/quant.csv + <out_dir>/onnx/
+python -m eo_edge_zoo.quantize <out_dir>/ckpt --method percentile   # other calibration (minmax | percentile | entropy), kept alongside
+python -m eo_edge_zoo.quantize <out_dir>/ckpt --out q.csv --onnx-dir onnx_q/ --threads 4
 ```
 
 Per checkpoint (from `save_ckpt=true` runs):
@@ -130,9 +130,9 @@ Selection uses `top1_val` only. Runs whose tuned recipe equals the original shar
 ## Edge metrics
 
 ```bash
-python -m eo_edge_zoo.edge --out edge.csv --img 64 224          # all backbones × {3, 13} bands × image sizes
-python -m eo_edge_zoo.edge --out edge.csv --threads 4 --onnx-dir onnx/   # 4 ORT threads, keep the .onnx files
-taskset -c 0 python -m eo_edge_zoo.edge --out edge.csv                  # pin to one core: steadier CPU latency
+python -m eo_edge_zoo.edge_metrics --out edge.csv --img 64 224          # all backbones × {3, 13} bands × image sizes
+python -m eo_edge_zoo.edge_metrics --out edge.csv --threads 4 --onnx-dir onnx/   # 4 ORT threads, keep the .onnx files
+taskset -c 0 python -m eo_edge_zoo.edge_metrics --out edge.csv                  # pin to one core: steadier CPU latency
 ```
 
 One row per (backbone, `in_chans`, `img_size`), batch size 1, random weights (these metrics depend only on the architecture and input shape):
@@ -146,7 +146,7 @@ One row per (backbone, `in_chans`, `img_size`), batch size 1, random weights (th
 | `ort_ms`, `ort_p95_ms` | median / p95 latency of the FP32 ONNX model (dynamo export, opset 18) on ONNX Runtime's CPU provider, `ort_threads` intra-op threads (default 1) |
 | `cpu` | CPU model the `ort_*` columns were measured on |
 
-If export or ONNX Runtime fails for a model, its latency is NaN, a warning is logged, and the other columns are still filled. From Python: `edge_metrics(model, in_chans, img)` for any `nn.Module`.
+If export or ONNX Runtime fails for a model, its latency is NaN, a warning is logged, and the other columns are still filled. From Python: `edge_metrics(model, in_chans, img_size)` for any `nn.Module`.
 
 Which columns hold where: `params_M`, `macs_G`, `act_mem_MB` and the `orin_*_est_ms` estimates are computed, so they are identical on any machine. `ort_ms` / `ort_p95_ms` are measured, so they are only comparable between rows from the same `cpu`. Keep the machine quiet (plugged in, other apps closed) and pin one core on CPUs with mixed core types.
 
@@ -192,4 +192,4 @@ agg = analysis.summary(res, edge=pd.read_csv("edge.csv"))       # + edge metrics
 analysis.plot_pareto(agg, x="orin_int8_est_ms", xlabel="est. Orin Nano INT8 latency (ms)", maximize_x=False)
 ```
 
-With `split_by=None`, every hyperparameter that varies in the data becomes its own column, so ad-hoc sweeps are summarised without extra code. Throughput comes from `python -m eo_edge_zoo.bench --out bench.csv`, and edge metrics from `python -m eo_edge_zoo.edge`. When both are merged, `params_M` comes from the edge table, which accounts for image size (a ViT's position embeddings grow with it).
+With `split_by=None`, every hyperparameter that varies in the data becomes its own column, so ad-hoc sweeps are summarised without extra code. Throughput comes from `python -m eo_edge_zoo.bench --out bench.csv`, and edge metrics from `python -m eo_edge_zoo.edge_metrics`. When both are merged, `params_M` comes from the edge table, which accounts for image size (a ViT's position embeddings grow with it).

@@ -1,4 +1,7 @@
-"""Throughput + peak memory: `python -m eo_edge_zoo.bench --out bench.csv`."""
+"""Training and inference throughput plus peak GPU memory per backbone.
+
+`python -m eo_edge_zoo.bench --out bench.csv`
+"""
 import argparse
 import gc
 import time
@@ -18,14 +21,15 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def imgs_per_s(model: torch.nn.Module, in_chans: int = 3, bs: int = 64, img: int = 224, train: bool = False,
+def imgs_per_s(model: torch.nn.Module, in_chans: int = 3, bs: int = 64, img_size: int = 224, train: bool = False,
                warmup: int = 10, iters: int = 50, dtype: torch.dtype = torch.bfloat16,
                device: torch.device | str = "cuda", num_classes: int = 10) -> tuple[float, float]:
-    """img/s + peak MB (NaN off-GPU). Synthetic batch, autocast, channels_last.
-    train=False: inference_mode fwd; train=True: fwd+bwd+AdamW step."""
+    """(images per second, peak GPU memory in MB or NaN off-GPU) on a synthetic batch, with autocast and channels_last.
+
+    train=False times an inference-mode forward pass; train=True times forward, backward and an AdamW step."""
     device = torch.device(device)
     model = model.to(device, memory_format=torch.channels_last)
-    x = torch.randn(bs, in_chans, img, img, device=device).contiguous(memory_format=torch.channels_last)
+    x = torch.randn(bs, in_chans, img_size, img_size, device=device).contiguous(memory_format=torch.channels_last)
     if train:
         model.train()
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
@@ -62,7 +66,7 @@ def imgs_per_s(model: torch.nn.Module, in_chans: int = 3, bs: int = 64, img: int
 
 def bench_backbones(backbones: Sequence[str] | None = None, in_chans: Sequence[int] = (3, 13), num_classes: int = 10,
                     **bench_kwargs) -> pd.DataFrame:
-    """One row per (backbone, in_chans). Random init: weights don't affect speed."""
+    """One row per (backbone, in_chans). Random init, since weights don't affect speed."""
     rows = []
     for backbone in backbones or BACKBONES:
         for chans in in_chans:
@@ -91,7 +95,7 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
     setup_logging()
-    bench = bench_backbones(args.backbones, bs=args.bs, img=args.img, warmup=args.warmup, iters=args.iters,
+    bench = bench_backbones(args.backbones, bs=args.bs, img_size=args.img, warmup=args.warmup, iters=args.iters,
                             device=args.device)
     bench.to_csv(args.out, index=False)
     print(bench.round(1).to_string(index=False))

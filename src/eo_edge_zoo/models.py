@@ -1,4 +1,4 @@
-"""Backbone registry, per-init model building, GPU-side input prep."""
+"""Backbone registry, model building per weight init, and GPU-side input preprocessing."""
 from dataclasses import dataclass
 
 import timm
@@ -13,10 +13,10 @@ from .tasks import Task, get_task
 
 @dataclass(frozen=True)
 class Backbone:
-    arch: str                # timm arch
-    imagenet_tag: str        # timm pretrained tag
-    s2_weights: str | None   # torchgeo "Enum.MEMBER", resolved lazily
-    inits: tuple[Init, ...]  # supported inits
+    arch: str                # timm architecture name
+    imagenet_tag: str        # timm pretrained-weights tag
+    s2_weights: str | None   # torchgeo weights as "Enum.MEMBER"; resolved lazily so torchgeo is only imported if used
+    inits: tuple[Init, ...]  # weight inits this backbone supports
 
     @property
     def imagenet_name(self) -> str:
@@ -31,15 +31,16 @@ BACKBONES = {
                          (Init.IMAGENET_RGB, Init.S2_SSL)),
     "vit_s16": Backbone("vit_small_patch16_224", "augreg_in21k_ft_in1k", "ViTSmall16_Weights.SENTINEL2_ALL_MOCO",
                         (Init.IMAGENET_RGB, Init.S2_SSL)),
-    "convnext_t": Backbone("convnext_tiny", "fb_in22k", None,  # no S2-SSL in torchgeo
+    "convnext_t": Backbone("convnext_tiny", "fb_in22k", None,  # torchgeo has no S2 SSL weights for it
                            (Init.IMAGENET_RGB, Init.IMAGENET_13CH)),
 }
-# keys allowed missing/unexpected when loading S2-SSL backbones (head + ViT final norm)
+# State-dict keys allowed to be missing/unexpected when loading S2 SSL backbones:
+# the classifier head and the ViT final norm.
 S2_OK_KEYS = {"fc.weight", "fc.bias", "head.weight", "head.bias", "norm.weight", "norm.bias"}
 
 
 def available(backbone: str, init: str) -> bool:
-    """Unknown backbone raises (typo in grid != silently dropped)."""
+    """Whether `backbone` supports `init`. Unknown backbones raise, so a grid typo fails instead of being skipped."""
     if backbone not in BACKBONES:
         raise ValueError(f"backbone={backbone!r} not in {list(BACKBONES)}")
     return BACKBONES[backbone].supports(init)
@@ -47,7 +48,8 @@ def available(backbone: str, init: str) -> bool:
 
 @dataclass
 class InputSpec:
-    """How raw int16 DN become model input: band idx, /scale, optional clip to [0,1], (x-mean)/std."""
+    """How raw int16 DN become model input: select bands `idx`, divide by `scale`, optionally clip to [0,1],
+    then normalise with (x - mean) / std."""
     idx: list[int]
     scale: float
     clip: bool
@@ -64,25 +66,28 @@ class InputSpec:
 
 
 def _s2_weights(name: str):
-    import torchgeo.models as tgm
-    enum, member = name.split(".")
-    return getattr(getattr(tgm, enum), member)
+    import torchgeo.models as torchgeo_models
+    enum_name, member_name = name.split(".")
+    return getattr(getattr(torchgeo_models, enum_name), member_name)
 
 
 def load_s2_weights(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
-    """Load S2-SSL backbone; only head / final-norm keys may differ."""
+    """Load S2 SSL backbone weights; only head / final-norm keys may differ."""
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
-    bad = (set(missing) | set(unexpected)) - S2_OK_KEYS
-    if bad:
-        raise ValueError(f"S2 checkpoint key mismatch: {sorted(bad)[:5]}...")
+    mismatched = (set(missing) | set(unexpected)) - S2_OK_KEYS
+    if mismatched:
+        raise ValueError(f"S2 checkpoint key mismatch: {sorted(mismatched)[:5]}...")
 
 
 def build(backbone: str, init: Init | str, num_classes: int | None = None, *, task: Task | str,
           device: torch.device | str = "cpu", band_mean: torch.Tensor | None = None,
           band_std: torch.Tensor | None = None, pretrained: bool = True, drop_rate: float = 0.0,
           drop_path_rate: float = 0.0) -> tuple[nn.Module, InputSpec]:
-    """-> (model on device, channels_last; InputSpec). Input bands, DN scaling, head size (num_classes=None) from task.
-    band_mean/std (over all task bands) needed for imagenet_13ch."""
+    """Return (model on device in channels_last, InputSpec).
+
+    Input bands, DN scaling and (if num_classes is None) head size come from `task`.
+    imagenet_13ch requires band_mean/band_std computed over all task bands.
+    """
     init, task = Init(init), get_task(task) if isinstance(task, str) else task
     num_classes = task.num_classes if num_classes is None else num_classes
     input_band_idx = task.input_idx(init)
@@ -97,7 +102,7 @@ def build(backbone: str, init: Init | str, num_classes: int | None = None, *, ta
     elif init is Init.IMAGENET_13CH:
         if band_mean is None or band_std is None:
             raise ValueError("imagenet_13ch needs band_mean/band_std")
-        # timm adapt_input_conv: stem filters tiled R,G,B,... over all bands, x 3/C
+        # timm adapt_input_conv tiles the RGB stem filters R,G,B,R,... over all bands and rescales by 3/C
         model = timm.create_model(entry.imagenet_name, pretrained=pretrained, in_chans=len(input_band_idx), **timm_kwargs)
         spec = InputSpec(input_band_idx, scale=1.0, clip=False, mean=band_mean, std=band_std)
     else:  # Init.S2_SSL
@@ -111,7 +116,7 @@ def build(backbone: str, init: Init | str, num_classes: int | None = None, *, ta
 
 def build_from(cfg: RunConfig, train_x: torch.Tensor, *, num_classes: int | None = None,
                device: torch.device | str = "cpu") -> tuple[nn.Module, InputSpec]:
-    """build() from RunConfig; train_x (int16) only used for imagenet_13ch band stats."""
+    """build() from a RunConfig. train_x (int16) is only used for imagenet_13ch band stats."""
     mean, std = band_stats(train_x) if cfg.init is Init.IMAGENET_13CH else (None, None)
     return build(cfg.backbone, cfg.init, cfg.num_classes if num_classes is None else num_classes, task=cfg.task,
                  device=device,
@@ -119,13 +124,16 @@ def build_from(cfg: RunConfig, train_x: torch.Tensor, *, num_classes: int | None
                  drop_rate=cfg.drop_rate, drop_path_rate=cfg.drop_path_rate)
 
 
-def prep(x_batch: torch.Tensor, spec: InputSpec, train: bool, img_size: int = 224) -> torch.Tensor:
-    """int16 batch -> normalised float batch at img_size on spec's device; train: random D4 aug."""
+def preprocess(x_batch: torch.Tensor, spec: InputSpec, train: bool, img_size: int = 224) -> torch.Tensor:
+    """Turn an int16 batch into a normalised float batch at img_size on spec's device.
+
+    With train=True, applies random D4 augmentation (flips/rotations by 90 degrees).
+    """
     device = spec.mean.device
     x = x_batch.to(device, non_blocking=True)[:, spec.idx].float() / spec.scale
     if spec.clip:
         x = x.clamp(0, 1)
-    if train:  # per-sample hflip, vflip, transpose = all 8 dihedral variants
+    if train:  # random per-sample hflip, vflip and transpose together reach all 8 dihedral variants
         batch_size = x.size(0)
         for transform in (lambda img: img.flip(-1), lambda img: img.flip(-2), lambda img: img.transpose(-1, -2)):
             applies = torch.rand(batch_size, device=device) < 0.5

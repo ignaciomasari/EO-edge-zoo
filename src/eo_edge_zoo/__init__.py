@@ -1,4 +1,4 @@
-"""eo-edge-zoo: EO tasks x backbones x recipes -> comparable accuracy + edge metrics."""
+"""eo-edge-zoo: benchmark EO tasks x backbones x training recipes on comparable accuracy and edge metrics."""
 import logging
 import sys
 
@@ -6,7 +6,7 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())  # library default
 
 
 class _StdoutHandler(logging.StreamHandler):
-    """Writes to current sys.stdout (Jupyter / pytest swap it after handler creation)."""
+    """Always writes to the current sys.stdout, because Jupyter and pytest replace it after handlers are created."""
 
     @property
     def stream(self):
@@ -18,12 +18,12 @@ class _StdoutHandler(logging.StreamHandler):
 
 
 def setup_logging(level: int = logging.INFO) -> logging.Logger:
-    """eo_edge_zoo.* records -> stdout as bare messages (CLI mains + notebook). Idempotent."""
+    """Send eo_edge_zoo.* log records to stdout as bare messages (for CLI entry points and notebooks). Idempotent."""
     logger = logging.getLogger(__name__)
     if not any(isinstance(handler, _StdoutHandler) for handler in logger.handlers):
         handler = _StdoutHandler()
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger.addHandler(handler)
     logger.setLevel(level)
-    logger.propagate = False  # root handlers (e.g. Lightning, basicConfig) -> no duplicate lines
+    logger.propagate = False  # skip root handlers (e.g. Lightning, basicConfig), which would print each line twice
     return logger

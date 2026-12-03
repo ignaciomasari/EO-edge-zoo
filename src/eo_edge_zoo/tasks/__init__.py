@@ -1,4 +1,7 @@
-"""Task = dataset (load + bands) + splits + head size + metrics. One registry entry per task."""
+"""Task registry, one TASKS entry per task.
+
+A task bundles a dataset (loading, band order), splits, head size and metrics.
+"""
 from .base import ClassificationTask, Task
 from .eurosat import EuroSAT
 

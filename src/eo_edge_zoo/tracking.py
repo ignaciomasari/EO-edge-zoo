@@ -1,4 +1,7 @@
-"""Optional W&B mirror of a run. results.csv stays source of truth (resume, analysis); wandb imported only if enabled."""
+"""Optional W&B mirror of a run.
+
+results.csv stays the source of truth for resume and analysis; wandb is imported only when enabled.
+"""
 import dataclasses
 import logging
 import os
@@ -11,26 +14,31 @@ log = logging.getLogger("eo_edge_zoo.tracking")
 
 
 def start(cfg: RunConfig) -> Any:
-    """wandb.init before training: missing login / package fails fast, not after GPU hours. FT logger reuses it."""
+    """Call wandb.init before training, so a missing login or package fails fast, not after GPU hours.
+
+    The FT Lightning logger reuses this run.
+    """
     import wandb
 
-    os.makedirs(cfg.out_dir, exist_ok=True)  # else wandb may fall back to /tmp
-    return wandb.init(project=cfg.wandb_project, name=config_hash(cfg), group=config_hash(cfg),  # group: retries
+    os.makedirs(cfg.out_dir, exist_ok=True)  # wandb falls back to /tmp if dir is missing
+    return wandb.init(project=cfg.wandb_project, name=config_hash(cfg), group=config_hash(cfg),  # group retries of a run
                       job_type=str(cfg.mode), dir=cfg.out_dir,
                       config={**recipe(cfg), "config_hash": config_hash(cfg)},
                       tags=[cfg.task, cfg.backbone, str(cfg.init), str(cfg.mode)])
 
 
 def lightning_logger() -> Any:
-    """FT curves (train_loss, lr, val) -> active run from start()."""
+    """Lightning logger that sends FT curves (train_loss, lr, val) to the run opened by start()."""
     from lightning.pytorch.loggers import WandbLogger
 
     return WandbLogger()
 
 
 def finish(run: Any, metrics: Metrics | None) -> None:
-    """Final metrics -> run summary; None = run failed / not in results.csv (exit code 1).
-    Never raises: a W&B error must not mask the training error or fail a run already in results.csv."""
+    """Write final metrics to the run summary and close it; metrics=None marks the run failed (exit code 1).
+
+    Never raises: a W&B error must not mask the training error or fail a run already in results.csv.
+    """
     try:
         if metrics is not None:
             run.summary.update(dataclasses.asdict(metrics))

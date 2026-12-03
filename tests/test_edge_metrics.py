@@ -6,13 +6,13 @@ import torch
 import torch.nn as nn
 
 from eo_edge_zoo.analysis import EDGE_COLS
-from eo_edge_zoo.edge import (
+from eo_edge_zoo.edge_metrics import (
     Device,
     OpCost,
     count_macs,
     count_params,
     cpu_name,
-    create,
+    create_model,
     edge_metrics,
     main,
     op_costs,
@@ -73,7 +73,7 @@ def test_roofline_takes_slower_of_compute_and_memory_plus_overhead():
 
 
 def test_create_builds_vit_for_img_and_cnn_without_img_arg():
-    vit, cnn = create("vit_small_patch16_224", 13, 64, 10), create("resnet18", 13, 64, 10)
+    vit, cnn = create_model("vit_small_patch16_224", 13, 64, 10), create_model("resnet18", 13, 64, 10)
     for model in (vit, cnn):
         assert model.eval()(torch.randn(1, 13, 64, 64)).shape == (1, 10)
 
@@ -90,7 +90,7 @@ def test_edge_metrics_ort_latency(tmp_path):
 def test_edge_metrics_export_failure_gives_nan_latency_not_crash(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("unsupported op")
-    monkeypatch.setattr("eo_edge_zoo.edge.export_onnx", boom)
+    monkeypatch.setattr("eo_edge_zoo.edge_metrics.export_onnx", boom)
     row = edge_metrics(conv_relu(inplace=True), 3, 8)
     assert math.isnan(row["ort_ms"]) and row["macs_G"] > 0
 

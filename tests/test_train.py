@@ -19,7 +19,7 @@ from eo_edge_zoo.train import lr_lambda, main, param_groups
     (100, 0.0),      # end
 ])
 def test_lr_warmup_then_cosine(step, expected):
-    assert lr_lambda(step, warm=10, total=100) == pytest.approx(expected, abs=1e-9)
+    assert lr_lambda(step, warmup_steps=10, total=100) == pytest.approx(expected, abs=1e-9)
 
 
 # --- weight decay groups
@@ -133,7 +133,7 @@ def test_checkpoint_reproduces_logged_test_accuracy(tmp_path, backbone, init):
     assert ckpt.metrics["top1_test"] == row["top1_test"]
     x_test, y_test = data["test"]
     with torch.no_grad():
-        preds = ckpt.model(bm.prep(x_test, ckpt.spec, False, ckpt.recipe["img_size"])).argmax(1)
+        preds = ckpt.model(bm.preprocess(x_test, ckpt.spec, False, ckpt.recipe["img_size"])).argmax(1)
     assert (preds == y_test).float().mean().item() == pytest.approx(row["top1_test"])
 
 

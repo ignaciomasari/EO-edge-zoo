@@ -12,7 +12,7 @@ pytest.importorskip("onnxscript")
 import onnx  # noqa: E402
 from test_train import fake_eurosat  # noqa: E402
 
-from eo_edge_zoo import quant  # noqa: E402
+from eo_edge_zoo import quantize  # noqa: E402
 from eo_edge_zoo.train import main as train_main  # noqa: E402
 
 
@@ -37,11 +37,11 @@ def trained_toy_net():
 
 def test_int8_model_is_quantized_and_keeps_predictions(tmp_path):
     model, (x, y) = trained_toy_net(), separable(seed=1)
-    fp32 = quant.export_fp32(model, x[:1], str(tmp_path / "m_fp32.onnx"))
-    int8 = quant.quantize_int8(fp32, str(tmp_path / "m_int8.onnx"), calib=separable(seed=2)[0][:64].numpy())
+    fp32 = quantize.export_fp32(model, x[:1], str(tmp_path / "m_fp32.onnx"))
+    int8 = quantize.quantize_int8(fp32, str(tmp_path / "m_int8.onnx"), calib=separable(seed=2)[0][:64].numpy())
     ops = {node.op_type for node in onnx.load(int8).graph.node}
     assert {"QuantizeLinear", "DequantizeLinear"} <= ops  # QDQ format (what TensorRT consumes)
-    preds_fp32, preds_int8 = quant.predict(fp32, x.numpy()), quant.predict(int8, x.numpy())
+    preds_fp32, preds_int8 = quantize.predict(fp32, x.numpy()), quantize.predict(int8, x.numpy())
     with torch.no_grad():
         assert (preds_fp32 == model(x).argmax(1).numpy()).all()  # ONNX FP32 == torch
     assert (preds_int8 == preds_fp32).mean() >= 0.95
@@ -51,9 +51,9 @@ def test_int8_model_is_quantized_and_keeps_predictions(tmp_path):
 def test_calibration_draws_seeded_samples_from_train_split_only():
     data = fake_eurosat(n=40)
     data["test"] = (torch.full_like(data["test"][0], -1), data["test"][1])  # would show up if test were used
-    idx_a, idx_b = quant.calib_idx(data, n=16, seed=0), quant.calib_idx(data, n=16, seed=0)
+    idx_a, idx_b = quantize.calib_idx(data, n=16, seed=0), quantize.calib_idx(data, n=16, seed=0)
     assert (idx_a == idx_b).all() and len(set(idx_a.tolist())) == 16 and idx_a.max() < 40
-    assert len(quant.calib_idx(data, n=999, seed=0)) == 40  # capped at train size
+    assert len(quantize.calib_idx(data, n=999, seed=0)) == 40  # capped at train size
 
 
 @pytest.fixture
@@ -67,15 +67,15 @@ def checkpoint_dir(tmp_path):
 
 
 def cli(out_dir, data, *extra):
-    return quant.main([str(out_dir / "ckpt"), "--calib-n", "16", "--latency-iters", "2", *extra],
+    return quantize.main([str(out_dir / "ckpt"), "--calib-n", "16", "--latency-iters", "2", *extra],
                       data={"eurosat": data})
 
 
 def test_cli_writes_one_row_per_checkpoint_with_fp32_and_int8_accuracy(checkpoint_dir):
     out_dir, data, row = checkpoint_dir
     cli(out_dir, data)
-    df = quant.read_quant(str(out_dir / "quant.csv"))
-    assert list(df.columns) == quant.QUANT_COLS and len(df) == 1
+    df = quantize.read_quant(str(out_dir / "quant.csv"))
+    assert list(df.columns) == quantize.QUANT_COLS and len(df) == 1
     saved = df.iloc[0]
     assert (saved.config_hash, saved.backbone, saved.init, saved.seed, saved.status) == (
         row["config_hash"], "resnet50", "s2_ssl", 0, "ok")
@@ -91,12 +91,12 @@ def test_cli_writes_one_row_per_checkpoint_with_fp32_and_int8_accuracy(checkpoin
 def test_rerun_skips_done_checkpoints(checkpoint_dir, monkeypatch):
     out_dir, data, _ = checkpoint_dir
     cli(out_dir, data)
-    monkeypatch.setattr(quant, "export_fp32", lambda *a, **k: pytest.fail("done checkpoint re-exported"))
+    monkeypatch.setattr(quantize, "export_fp32", lambda *a, **k: pytest.fail("done checkpoint re-exported"))
     cli(out_dir, data)
     assert len(pd.read_csv(out_dir / "quant.csv")) == 1
     monkeypatch.undo()
     cli(out_dir, data, "--method", "percentile")  # other calibration = new quantization, kept side by side
-    df = quant.read_quant(str(out_dir / "quant.csv"))
+    df = quantize.read_quant(str(out_dir / "quant.csv"))
     assert sorted(df.calib_method) == ["minmax", "percentile"] and (df.status == "ok").all()
     assert len(list((out_dir / "onnx").glob("*_int8_*.onnx"))) == 2
 
@@ -106,7 +106,7 @@ def test_export_failure_is_logged_as_row_and_retried_later(checkpoint_dir, monke
 
     def boom(*args, **kwargs):
         raise RuntimeError("unsupported op aten::foo")
-    monkeypatch.setattr(quant, "export_fp32", boom)
+    monkeypatch.setattr(quantize, "export_fp32", boom)
     cli(out_dir, data)
     failed = pd.read_csv(out_dir / "quant.csv").iloc[0]
     assert failed.status.startswith("export failed") and "aten::foo" in failed.status
@@ -115,7 +115,7 @@ def test_export_failure_is_logged_as_row_and_retried_later(checkpoint_dir, monke
     cli(out_dir, data)
     df = pd.read_csv(out_dir / "quant.csv")
     assert df.status.tolist() == [failed.status, "ok"]  # failure retried; history kept
-    assert len(quant.read_quant(str(out_dir / "quant.csv"))) == 1  # reader keeps last row per hash
+    assert len(quantize.read_quant(str(out_dir / "quant.csv"))) == 1  # reader keeps last row per hash
 
 
 
@@ -123,13 +123,13 @@ def test_unreadable_checkpoint_gets_failed_row_and_batch_continues(checkpoint_di
     out_dir, data, row = checkpoint_dir
     (out_dir / "ckpt" / "0000000000.pt").write_bytes(b"truncated")  # sorts first
     cli(out_dir, data)
-    df = quant.read_quant(str(out_dir / "quant.csv"))
+    df = quantize.read_quant(str(out_dir / "quant.csv"))
     status = dict(zip(df.config_hash, df.status, strict=True))
     assert status["0000000000"].startswith("load failed") and status[row["config_hash"]] == "ok"
 
 
 def test_numeric_looking_hash_survives_csv_roundtrip(tmp_path):
     path = str(tmp_path / "quant.csv")
-    pd.DataFrame([dict.fromkeys(quant.QUANT_COLS) | dict(config_hash="0123456789", calib_method="minmax",
+    pd.DataFrame([dict.fromkeys(quantize.QUANT_COLS) | dict(config_hash="0123456789", calib_method="minmax",
                                                           calib_n=256, status="ok")]).to_csv(path, index=False)
-    assert quant.read_quant(path).config_hash.tolist() == ["0123456789"]
+    assert quantize.read_quant(path).config_hash.tolist() == ["0123456789"]

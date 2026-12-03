@@ -3,7 +3,7 @@ from test_grid import DEFAULT
 
 from eo_edge_zoo.grid import expand
 from eo_edge_zoo.results import log_row
-from eo_edge_zoo.tune import pick
+from eo_edge_zoo.tune import pick_best
 
 
 def sweep_file(tmp_path):
@@ -32,7 +32,7 @@ def test_pick_best_on_val_per_backbone_ignoring_test_and_foreign_rows(tmp_path):
         log(run, *special.get(key, (0.80, 0.80)))
     foreign = expand(sweep, ["seed=1"])[0]              # not a sweep run (other seed)
     log(foreign, 0.99, 0.99)
-    assert pick(sweep) == {("resnet50", "imagenet_rgb"): dict(lr=1e-4, drop_path_rate=0.1),
+    assert pick_best(sweep) == {("resnet50", "imagenet_rgb"): dict(lr=1e-4, drop_path_rate=0.1),
                        ("vit_s16", "imagenet_rgb"): dict(lr=1e-3, drop_path_rate=0.0)}
 
 
@@ -40,7 +40,7 @@ def test_pick_skips_pairs_without_results(tmp_path):
     sweep = sweep_file(tmp_path)
     run = next(run for run in expand(sweep) if run.cfg.backbone == "vit_s16")
     log(run, 0.9, 0.9)
-    assert pick(sweep) == {("vit_s16", "imagenet_rgb"): dict(lr=run.cfg.lr, drop_path_rate=run.cfg.drop_path_rate)}
+    assert pick_best(sweep) == {("vit_s16", "imagenet_rgb"): dict(lr=run.cfg.lr, drop_path_rate=run.cfg.drop_path_rate)}
 
 
 def test_write_tuned_handles_enum_hparams(tmp_path):

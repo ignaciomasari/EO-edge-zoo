@@ -2,21 +2,21 @@ import pytest
 import torch
 from timm.layers import DropPath
 
-from eo_edge_zoo.models import InputSpec, build, load_s2_weights, prep
+from eo_edge_zoo.models import InputSpec, build, load_s2_weights, preprocess
 
 
 def first_conv_in_chans(model):
     return next(mod for mod in model.modules() if isinstance(mod, torch.nn.Conv2d)).in_channels
 
 
-# --- prep
+# --- preprocess
 
 S2 = InputSpec(idx=list(range(13)), scale=10_000.0, clip=False, mean=torch.zeros(13), std=torch.ones(13))
 
 
 def test_prep_s2_scales_dn_to_reflectance_and_resizes():
     x = torch.full((2, 13, 4, 4), 5000, dtype=torch.int16)
-    out = prep(x, S2, train=False, img_size=8)
+    out = preprocess(x, S2, train=False, img_size=8)
     assert out.shape == (2, 13, 8, 8)
     assert torch.allclose(out, torch.full_like(out, 0.5))
 
@@ -25,7 +25,7 @@ def test_prep_rgb_selects_red_green_blue_and_clips():
     x = torch.zeros(1, 13, 4, 4, dtype=torch.int16)
     x[:, 3], x[:, 2], x[:, 1] = 6000, 1500, 0  # B04 over-range, B03 half, B02 zero
     spec = InputSpec(idx=[3, 2, 1], scale=3000.0, clip=True, mean=torch.full((3,), 0.5), std=torch.full((3,), 0.5))
-    out = prep(x, spec, train=False, img_size=4)
+    out = preprocess(x, spec, train=False, img_size=4)
     assert out[0, :, 0, 0].tolist() == [1.0, 0.0, -1.0]  # (clip(v/3000)-.5)/.5
 
 
@@ -33,21 +33,21 @@ def test_prep_zscore_per_band():
     x = torch.zeros(1, 13, 4, 4, dtype=torch.int16)
     x[:, 0] = 300
     spec = InputSpec(idx=list(range(13)), scale=1.0, clip=False, mean=torch.full((13,), 100.0), std=torch.full((13,), 50.0))
-    out = prep(x, spec, train=False, img_size=4)
+    out = preprocess(x, spec, train=False, img_size=4)
     assert out[0, 0, 0, 0].item() == 4.0 and out[0, 1, 0, 0].item() == -2.0
 
 
 def test_prep_train_aug_only_rearranges_pixels():
     torch.manual_seed(0)
     x = torch.randint(0, 10_000, (16, 13, 4, 4), dtype=torch.int16)
-    ev, tr = prep(x, S2, train=False, img_size=4), prep(x, S2, train=True, img_size=4)
+    ev, tr = preprocess(x, S2, train=False, img_size=4), preprocess(x, S2, train=True, img_size=4)
     assert torch.equal(ev.flatten(2).sort(-1).values, tr.flatten(2).sort(-1).values)
     assert not torch.equal(ev, tr)  # 16 samples: some flipped
 
 
 def test_prep_eval_is_deterministic():
     x = torch.randint(0, 10_000, (4, 13, 4, 4), dtype=torch.int16)
-    assert torch.equal(prep(x, S2, False, 8), prep(x, S2, False, 8))
+    assert torch.equal(preprocess(x, S2, False, 8), preprocess(x, S2, False, 8))
 
 
 # --- build (no downloads)
