@@ -87,7 +87,7 @@ def read_results(path: str) -> pd.DataFrame | None:
     kept; rows w/o hash (notebook) all kept."""
     if not _ensure_schema(path):
         return None
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, dtype={"config_hash": str})  # else all-digit hashes -> int, leading zeros lost
     rerun = df.config_hash.notna() & df.config_hash.duplicated(keep="last")
     return df[~rerun].reset_index(drop=True)
 

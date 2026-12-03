@@ -116,3 +116,23 @@ def test_pareto_lower_latency_is_better_when_not_maximize_x():
     points = pd.DataFrame(dict(ort_ms=[10, 20, 30], top1=[0.90, 0.85, 0.95]))
     assert pareto(points, "ort_ms", maximize_x=False).ort_ms.tolist() == [10, 30]
     assert pareto(points, "ort_ms").ort_ms.tolist() == [30]
+
+
+# --- INT8 table (quant.csv)
+def test_quant_table_averages_seeds_and_skips_failed_rows():
+    import pandas as pd
+
+    from eo_edge_zoo.analysis import quant_table
+    quant = pd.DataFrame([
+        dict(backbone="resnet50", init="s2_ssl", frac=1.0, in_chans=13, img_size=224, calib_method="minmax",
+             calib_n=256, seed=s, top1_test_fp32=f, top1_test_int8=i, int8_drop_pp=100 * (f - i),
+             int8_agree=a, fp32_MB=90.0, int8_MB=23.0, ort_fp32_ms=30.0 + s, ort_int8_ms=20.0, status="ok")
+        for s, f, i, a in [(0, 0.99, 0.98, 0.99), (1, 0.99, 0.97, 0.98)]] + [
+        dict(backbone="vit_s16", init="s2_ssl", frac=1.0, in_chans=13, img_size=224, calib_method="minmax",
+             calib_n=256, seed=0, top1_test_fp32=0.98, top1_test_int8=float("nan"),
+             int8_drop_pp=float("nan"), int8_agree=float("nan"), status="quantize failed: boom")])
+    table = quant_table(quant)
+    resnet = table.loc[("resnet50", "s2_ssl", 1.0, 13, 224, "minmax", 256)]
+    assert (resnet["FP32 %"], resnet["INT8 %"], resnet["INT8 drop pp"]) == ("99.0 ± 0.0", "97.5 ± 0.7", "1.5 ± 0.7")
+    assert resnet["agree %"] == pytest.approx(98.5) and resnet["CPU ms FP32"] == pytest.approx(30.5)
+    assert resnet["n"] == 2 and "vit_s16" not in table.index.get_level_values("backbone")  # failures: separate

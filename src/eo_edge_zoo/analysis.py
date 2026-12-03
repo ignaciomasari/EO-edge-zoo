@@ -13,6 +13,7 @@ GROUP = [k for k in KEY if k != "seed"] + ["in_chans"]  # summary rows
 log = logging.getLogger(__name__)
 BENCH_COLS = ["params_M", "infer_ips", "infer_mem_MB", "train_ips", "train_mem_MB"]  # bench.csv
 EDGE_KEY = ["backbone", "in_chans", "img_size"]
+QUANT_GROUP = ["backbone", "init", "frac", "in_chans", "img_size", "calib_method", "calib_n"]  # quant_table rows
 EDGE_COLS = ["params_M", "macs_G", "act_mem_MB", "orin_fp16_est_ms", "orin_int8_est_ms", "ort_ms",
              "ort_p95_ms"]  # edge.csv metrics
 
@@ -115,6 +116,20 @@ def table(agg: pd.DataFrame, split_by: Sequence[str] = ()) -> pd.DataFrame:
         if cols := [col for col in cols if col in agg]:
             wide = wide.join(agg.groupby(index_cols, dropna=False)[cols].first().round(decimals))
     return wide
+
+
+def quant_table(quant: pd.DataFrame) -> pd.DataFrame:
+    """quant.csv (status ok rows) -> per QUANT_GROUP: FP32 / INT8 test top-1 and drop "mean ± std" over seeds
+    (drop paired per seed), prediction agreement, size, CPU latency, n seeds."""
+    ok = quant[quant.status == "ok"]
+    groups = ok.groupby(QUANT_GROUP, dropna=False)
+    mean_std = lambda values, scale: f"{scale * values.mean():.1f} ± {scale * values.std(ddof=1) if len(values) > 1 else 0:.1f}"
+    fmt = lambda col, scale: groups[col].agg(mean_std, scale=scale)
+    return pd.DataFrame({
+        "FP32 %": fmt("top1_test_fp32", 100), "INT8 %": fmt("top1_test_int8", 100),
+        "INT8 drop pp": fmt("int8_drop_pp", 1),
+        "agree %": 100 * groups.int8_agree.mean(), "MB FP32": groups.fp32_MB.mean(), "MB INT8": groups.int8_MB.mean(),
+        "CPU ms FP32": groups.ort_fp32_ms.mean(), "CPU ms INT8": groups.ort_int8_ms.mean(), "n": groups.size()})
 
 
 def pareto(points: pd.DataFrame, x: str = "infer_ips", y: str = "top1", maximize_x: bool = True) -> pd.DataFrame:

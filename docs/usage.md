@@ -74,6 +74,33 @@ logits = ckpt.model(prep(x_int16, ckpt.spec, False, ckpt.recipe["img_size"]))
 ckpt.metrics["top1_test"]                                         # accuracy as logged
 ```
 
+## INT8 export and accuracy after quantization
+
+```bash
+python -m eo_edge_zoo.quant <out_dir>/ckpt                       # every checkpoint -> <out_dir>/quant.csv + <out_dir>/onnx/
+python -m eo_edge_zoo.quant <out_dir>/ckpt --method percentile   # other calibration (minmax | percentile | entropy), kept alongside
+python -m eo_edge_zoo.quant <out_dir>/ckpt --out q.csv --onnx-dir onnx_q/ --threads 4
+```
+
+Per checkpoint (from `save_ckpt=true` runs):
+1. **Export:** FP32 ONNX of the model alone (dynamo exporter, opset 18, dynamic batch), weights in one file: `onnx/<hash>_fp32.onnx`. Band selection, scaling, resize and normalisation stay outside the graph (`models.prep`), so FP32 and INT8 get identical inputs.
+2. **Quantize:** ONNX Runtime static post-training quantization (`onnx/<hash>_int8_<method>_n<calib_n>.onnx`): QDQ format, per-channel symmetric INT8 weights, symmetric INT8 activations, which is what TensorRT expects. Activation ranges are calibrated on `--calib-n` (default 256) seeded samples from the **train** split; the test split is never used for calibration.
+3. **Evaluate:** both models on the full test split, plus CPU latency at batch size 1 (ONNX Runtime CPU provider, `--threads`, default 1).
+
+| column | meaning |
+|---|---|
+| `top1_test_torch` | test top-1 logged by the training run (PyTorch) |
+| `top1_test_fp32`, `top1_test_int8` | test top-1 of the FP32 and INT8 ONNX models. FP32 should match `top1_test_torch` |
+| `int8_drop_pp` | FP32 − INT8, percentage points (positive = INT8 worse) |
+| `int8_agree` | share of test images where INT8 predicts the same class as FP32 |
+| `fp32_MB`, `int8_MB` | ONNX file sizes |
+| `ort_fp32_ms`, `ort_int8_ms`, `ort_threads`, `cpu` | median batch-1 CPU latency and where it was measured |
+| `status` | `ok`, or `<stage> failed: <error>` (stages: prep, export, fp32 eval, quantize, int8 eval, latency) |
+
+A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. One quantization = (checkpoint, `calib_method`, `calib_n`): re-running skips those with an `ok` row and retries failed ones, and another method or sample count adds new rows next to the old ones. `quant.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and calibration. Test images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
+
+INT8 CPU latency shows ONNX Runtime's INT8 kernels on this CPU, not Jetson speed. The INT8 model is the input for TensorRT on the device (roadmap #16).
+
 ## Experiment tracking (W&B, optional)
 
 `results.csv` is the source of truth: resume, tuning and analysis read only it. With `wandb=true`, each run is also mirrored to Weights & Biases:

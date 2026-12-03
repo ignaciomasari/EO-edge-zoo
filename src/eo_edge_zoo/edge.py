@@ -167,11 +167,13 @@ def cpu_name() -> str:
     return platform.processor() or platform.machine()
 
 
-def export_onnx(model: nn.Module, x: torch.Tensor, path: str, opset: int = 18) -> str:
-    """FP32 ONNX, static shape of x (dynamo exporter). -> path."""
+def export_onnx(model: nn.Module, x: torch.Tensor, path: str, opset: int = 18, dynamic_shapes=None,
+                external_data: bool = True) -> str:
+    """FP32 ONNX (dynamo exporter), shape of x unless dynamic_shapes. external_data=False: weights in .onnx (<2 GB)."""
     model = model.eval().to(memory_format=torch.contiguous_format)
     with torch.inference_mode(False):  # exporter traces, needs normal tensors
-        torch.onnx.export(model, (x.contiguous(),), path, dynamo=True, opset_version=opset, verbose=False)
+        torch.onnx.export(model, (x.contiguous(),), path, dynamo=True, opset_version=opset, verbose=False,
+                          dynamic_shapes=dynamic_shapes, external_data=external_data)
     return path
 
 
