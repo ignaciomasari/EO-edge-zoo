@@ -136,3 +136,14 @@ def test_quant_table_averages_seeds_and_skips_failed_rows():
     assert (resnet["FP32 %"], resnet["INT8 %"], resnet["INT8 drop pp"]) == ("99.0 ± 0.0", "97.5 ± 0.7", "1.5 ± 0.7")
     assert resnet["agree %"] == pytest.approx(98.5) and resnet["CPU ms FP32"] == pytest.approx(30.5)
     assert resnet["n"] == 2 and "vit_s16" not in table.index.get_level_values("backbone")  # failures: separate
+
+
+def test_new_recipe_keys_missing_from_old_rows_count_as_default():
+    import pandas as pd
+
+    from eo_edge_zoo.analysis import hparams, varied
+    rows = pd.DataFrame([dict(backbone="resnet50", init="imagenet_rgb", mode="ft", frac=0.1, seed=0,
+                              config=json.dumps({"lr": 2e-4})),
+                         dict(backbone="resnet50", init="imagenet_rgb", mode="ft", frac=0.1, seed=0,
+                              config=json.dumps({"lr": 2e-4, "optimizer": "adam"}))])
+    assert hparams(rows).optimizer.tolist() == ["adamw", "adam"] and varied(rows) == ["optimizer"]

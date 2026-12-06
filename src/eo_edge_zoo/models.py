@@ -133,6 +133,9 @@ def preprocess(x_batch: torch.Tensor, spec: InputSpec, train: bool, img_size: in
     x = x_batch.to(device, non_blocking=True)[:, spec.idx].float() / spec.scale
     if spec.clip:
         x = x.clamp(0, 1)
+    # Normalising is linear per channel, so it commutes with the flips and the bilinear resize below;
+    # doing it at native size is cheaper.
+    x = (x - spec.mean) / spec.std
     if train:  # random per-sample hflip, vflip and transpose together reach all 8 dihedral variants
         batch_size = x.size(0)
         for transform in (lambda img: img.flip(-1), lambda img: img.flip(-2), lambda img: img.transpose(-1, -2)):
@@ -140,5 +143,4 @@ def preprocess(x_batch: torch.Tensor, spec: InputSpec, train: bool, img_size: in
             x = torch.where(applies.view(batch_size, 1, 1, 1), transform(x), x)
     if x.shape[-1] != img_size or x.shape[-2] != img_size:
         x = F.interpolate(x, size=img_size, mode="bilinear", align_corners=False)
-    x = (x - spec.mean) / spec.std
     return x.contiguous(memory_format=torch.channels_last)

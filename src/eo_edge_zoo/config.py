@@ -51,6 +51,19 @@ class Aug(StrEnum):
     NONE = "none"
 
 
+class Optimizer(StrEnum):
+    ADAMW = "adamw"  # decoupled weight decay
+    ADAM = "adam"    # weight decay added to the gradient (L2), as in torch.optim.Adam
+    SGD = "sgd"      # momentum 0.9, Nesterov; weight decay as L2
+
+
+class Sched(StrEnum):
+    """LR shape after warmup."""
+    COSINE = "cosine"      # cosine decay to 0
+    LINEAR = "linear"      # linear decay to 0
+    CONSTANT = "constant"  # flat at lr
+
+
 @dataclass
 class RunConfig:
     # run
@@ -68,9 +81,13 @@ class RunConfig:
     # FT recipe
     epochs: int | None = None  # None: use epochs_by_frac[frac]
     epochs_by_frac: dict[float, int] = field(default_factory=lambda: dict(EPOCHS_BY_FRAC))
+    optimizer: Optimizer = Optimizer.ADAMW
     lr: float = 2e-4
     wd: float = 0.05
+    wd_filter: bool = True       # no weight decay on norm/bias (1-d) params, pos_embed and cls_token
+    layer_decay: float = 1.0     # <1: layer-wise LR decay, lr * layer_decay^(depth below the head); 1 = off
     warmup_frac: float = 0.05    # share of total steps spent in LR warmup
+    sched: Sched = Sched.COSINE
     label_smooth: float = 0.1
     clip: float = 1.0            # gradient-norm clip
     bs: int = 64
@@ -90,6 +107,7 @@ class RunConfig:
     accelerator: str = "auto"
     num_workers: int = 0            # DataLoader workers; 0 is fine since data is already in RAM
     progress: bool = True
+    diagnostics: bool = False       # FT: also log gradient norm, weight drift from init and train accuracy
     curves: bool = True             # FT: write out_dir/runs/<hash>/metrics.csv
     tensorboard: bool = False       # FT: also write TensorBoard events (needs tensorboard)
     save_ckpt: bool = False         # FT: save weights to out_dir/ckpt/<hash>.pt (~100 MB for RN50)
@@ -137,9 +155,12 @@ def base_type(annotation: Any) -> Any:
 
 SHARED_KEYS = {"task", "mode", "backbone", "init", "frac", "seed", "img_size", "num_classes", "pretrained", "precision"}
 SYSTEM_KEYS = {"out_dir", "data_root", "results_csv", "accelerator", "num_workers", "progress", "curves", "tensorboard",
-               "save_ckpt", "wandb", "wandb_project"}
+               "save_ckpt", "wandb", "wandb_project", "diagnostics"}
 FT_KEYS = {"epochs", "epochs_by_frac", "lr", "wd", "warmup_frac", "label_smooth", "clip", "bs",
-           "drop_rate", "drop_path_rate", "aug", "val_every"}
+           "drop_rate", "drop_path_rate", "aug", "val_every", "optimizer", "wd_filter", "layer_decay", "sched"}
+# Recipe keys added after the bake-off ran. They are left out of the hash while at their default,
+# so runs from before they existed keep their hash and are not redone.
+OMIT_IF_DEFAULT = {"optimizer", "wd_filter", "layer_decay", "sched"}
 LP_KEYS = {"lp_epochs", "lp_lr", "lp_bs", "lp_wd_grid"}
 MODE_KEYS = {Mode.FT: FT_KEYS, Mode.LP: LP_KEYS}
 # Every field must be in exactly one group; otherwise a new field silently changes (or misses) the hash.
@@ -148,12 +169,19 @@ assert set().union(*_key_groups) == {field.name for field in dataclasses.fields(
     sum(map(len, _key_groups)) == len(dataclasses.fields(RunConfig))
 
 
+RECIPE_DEFAULTS = {field.name: field.default for field in dataclasses.fields(RunConfig)
+                   if field.default is not dataclasses.MISSING}
+
+
 def recipe(cfg: RunConfig) -> dict[str, Any]:
     """Fields that define the run for cfg.mode (shared keys plus the mode's own), with epochs resolved."""
     keep = SHARED_KEYS | MODE_KEYS[cfg.mode]
     values = {key: value for key, value in dataclasses.asdict(cfg).items() if key in keep}
     if cfg.task == DEFAULT_TASK:
         del values["task"]
+    for key in OMIT_IF_DEFAULT & values.keys():
+        if values[key] == RECIPE_DEFAULTS[key]:
+            del values[key]
     if cfg.mode == Mode.FT:
         del values["epochs_by_frac"]
         values["epochs"] = cfg.max_epochs

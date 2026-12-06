@@ -145,3 +145,26 @@ def test_eurosat_hash_omits_task_other_tasks_include_it(monkeypatch):
     other = load_config(None, ["task=file_order"])
     assert recipe(other)["task"] == "file_order" and other.num_classes == 3
     assert config_hash(other) != config_hash(load_config())
+
+
+# --- recipe keys added after the bake-off: default values must not change existing hashes
+
+
+def test_hashes_of_existing_runs_unchanged_by_new_recipe_keys():
+    # Values recorded before optimizer / wd_filter / layer_decay / sched existed.
+    assert config_hash(load_config()) == "c244a4f977"
+    assert config_hash(load_config(None, ["mode=lp"])) == "6bb3c95df5"
+    assert config_hash(load_config(None, ["backbone=vit_s16", "lr=5e-4", "frac=0.01", "seed=2"])) == "74aa4da913"
+    assert config_hash(load_config(None, ["optimizer=adamw", "sched=cosine", "wd_filter=true", "layer_decay=1",
+                                          "diagnostics=true"])) == "c244a4f977"
+
+
+@pytest.mark.parametrize("change", ["optimizer=adam", "sched=linear", "wd_filter=false", "layer_decay=0.75"])
+def test_new_recipe_keys_change_hash_when_not_default(change):
+    assert config_hash(load_config(None, [change])) != config_hash(load_config())
+
+
+@pytest.mark.parametrize("bad", ["optimizer=lion", "sched=step"])
+def test_invalid_optimizer_or_schedule_raises(bad):
+    with pytest.raises(ValueError, match=bad.split("=")[1]):
+        load_config(None, [bad])

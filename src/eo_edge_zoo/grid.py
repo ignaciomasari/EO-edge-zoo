@@ -39,6 +39,10 @@ class Run:
     cfg: RunConfig
     run_id: str  # config_hash
 
+    def describe(self) -> str:
+        cfg = self.cfg
+        return f"{cfg.mode} {cfg.backbone} {cfg.init} frac={cfg.frac} seed={cfg.seed}"
+
 
 def to_plain(value: Any) -> Any:
     """Unwrap an Enum to its value so yaml.safe_dump accepts it."""
@@ -73,7 +77,11 @@ class GridSpec:
     @classmethod
     def load(cls, path: str) -> "GridSpec":
         with open(path) as file:
-            spec = yaml.safe_load(file)
+            return cls.from_dict(yaml.safe_load(file), path)
+
+    @classmethod
+    def from_dict(cls, spec: dict[str, Any], path: str) -> "GridSpec":
+        """Build from parsed YAML; `base` is resolved relative to the directory of `path`."""
         if unknown := set(spec) - {"base", "set", "grid", "rules"}:
             raise ValueError(f"unknown grid keys in {path}: {sorted(unknown)}")
         base = os.path.join(os.path.dirname(os.path.abspath(path)), spec.get("base", "default.yaml"))
@@ -163,19 +171,30 @@ def _log_failure(run: Run, returncode: int, log_path: str, error: str) -> None:
 
 def launch(grid_path: str, overrides: Sequence[str] = (), cmd: Sequence[str] | None = None, dry_run: bool = False,
            timeout_s: float | None = None) -> dict[str, int]:
-    """Run the pending grid runs and return counts dict(ok, failed, skipped).
+    """Run the pending runs of a grid YAML and return counts dict(ok, failed, skipped).
 
     cmd: child argv prefix (default: eo_edge_zoo.train). timeout_s: kill a hung run and record it as a failure.
     """
-    runs = expand(grid_path, overrides)
+    return launch_runs(expand(grid_path, overrides), cmd, dry_run, timeout_s)
+
+
+def launch_runs(runs: Sequence[Run], cmd: Sequence[str] | None = None, dry_run: bool = False,
+                timeout_s: float | None = None) -> dict[str, int]:
+    """Like launch(), for runs that are already expanded (e.g. ablation.AblationSpec.expand()).
+
+    Runs sharing a config_hash are launched once.
+    """
+    unique = {}
+    for run in runs:
+        unique.setdefault(run.run_id, run)  # first run per hash, order kept
+    runs = list(unique.values())
     todo = pending(runs)
     counts = dict(ok=0, failed=0, skipped=len(runs) - len(todo))
     log.info("%d runs, %d to do", len(runs), len(todo))
     env = child_env()
     for run_number, run in enumerate(todo, 1):
         cfg = run.cfg
-        label = (f"[{run_number}/{len(todo)}] {cfg.mode} {cfg.backbone} {cfg.init} "
-                 f"frac={cfg.frac} seed={cfg.seed} ({run.run_id})")
+        label = f"[{run_number}/{len(todo)}] {run.describe()} ({run.run_id})"
         if dry_run:
             log.info(label)
             continue

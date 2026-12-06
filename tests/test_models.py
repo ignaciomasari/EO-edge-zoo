@@ -45,6 +45,17 @@ def test_prep_train_aug_only_rearranges_pixels():
     assert not torch.equal(ev, tr)  # 16 samples: some flipped
 
 
+@pytest.mark.parametrize("clip", [False, True])
+def test_prep_normalising_before_resize_matches_after(clip):
+    torch.manual_seed(0)
+    x = torch.randint(0, 10_000, (4, 13, 16, 16), dtype=torch.int16)
+    spec = InputSpec(idx=list(range(13)), scale=3000.0, clip=clip, mean=torch.rand(13), std=torch.rand(13) + 0.1)
+    scaled = (x.float() / spec.scale).clamp(0, 1) if clip else x.float() / spec.scale
+    resized_then_normalised = (torch.nn.functional.interpolate(scaled, size=56, mode="bilinear", align_corners=False)
+                               - spec.mean) / spec.std
+    assert torch.allclose(preprocess(x, spec, train=False, img_size=56), resized_then_normalised, atol=1e-5)
+
+
 def test_prep_eval_is_deterministic():
     x = torch.randint(0, 10_000, (4, 13, 4, 4), dtype=torch.int16)
     assert torch.equal(preprocess(x, S2, False, 8), preprocess(x, S2, False, 8))

@@ -29,7 +29,20 @@ config_hash(cfg)   # run id: depends only on recipe fields (not paths, workers, 
 row = run(cfg)     # loads the task's data, trains, appends a ResultRow to cfg.results_csv, returns it
 ```
 
-`RunConfig` validates on construction: unknown keys, an unknown `task`, invalid `mode` / `init` / `aug` values and bad types raise before anything trains. `mode` is `ft` (fine-tune) or `lp` (linear probe), and only the fields of that mode enter the hash.
+`RunConfig` validates on construction: unknown keys, an unknown `task`, invalid `mode` / `init` / `aug` / `optimizer` / `sched` values and bad types raise before anything trains. `mode` is `ft` (fine-tune) or `lp` (linear probe), and only the fields of that mode enter the hash.
+
+FT recipe options beyond the defaults:
+
+| key | values | effect |
+|---|---|---|
+| `optimizer` | `adamw` (default), `adam`, `sgd` | `adam` adds weight decay to the gradient (L2) instead of decoupling it; `sgd` uses momentum 0.9 with Nesterov |
+| `sched` | `cosine` (default), `linear`, `constant` | LR shape after the linear warmup |
+| `wd_filter` | `true` (default), `false` | `false` also decays norm/bias params, `pos_embed` and `cls_token` |
+| `layer_decay` | `1.0` (default, off) or < 1 | layer-wise LR decay with timm's layer groups: lr × layer_decay^(depth below the head) |
+
+These four keys were added after the bake-off ran. At their default value they are left out of the hash, so earlier runs keep their hash and are not redone.
+
+`diagnostics=true` (not part of the hash) also logs the gradient norm before clipping, train accuracy, and the weight drift ‖w − w0‖ / ‖w0‖ from the pretrained weights (overall, 1-d params, weight matrices) to `out_dir/runs/<hash>/metrics.csv`. Read it back with `ablation.read_curves(out_dir, config_hash)`.
 
 ## Grids
 
@@ -97,7 +110,7 @@ Per checkpoint (from `save_ckpt=true` runs):
 | `ort_fp32_ms`, `ort_int8_ms`, `ort_threads`, `cpu` | median batch-1 CPU latency and where it was measured |
 | `status` | `ok`, or `<stage> failed: <error>` (stages: prep, export, fp32 eval, quantize, int8 eval, latency) |
 
-A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. One quantization = (checkpoint, `calib_method`, `calib_n`): re-running skips those with an `ok` row and retries failed ones, and another method or sample count adds new rows next to the old ones. `quant.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and calibration. Test images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
+A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. One quantization = (checkpoint, `calib_method`, `calib_n`): re-running skips those with an `ok` row and retries failed ones, and another method or sample count adds new rows next to the old ones. `quantize.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and calibration. Test images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
 
 INT8 CPU latency shows ONNX Runtime's INT8 kernels on this CPU, not Jetson speed. The INT8 model is the input for TensorRT on the device (roadmap #16).
 
@@ -127,6 +140,24 @@ python -m eo_edge_zoo.grid <out_dir>/tuned.yaml                  # grid + rules 
 
 Selection uses `top1_val` only. Runs whose tuned recipe equals the original share its hash and are not rerun.
 
+## Recipe ablations
+
+`configs/ablation.yaml` changes one recipe setting at a time from a base recipe per (backbone, init): optimizer, lr, weight decay, warmup, schedule, layer decay, label smoothing, gradient clipping, batch size, augmentation, stochastic depth, epochs and precision. It has the keys of a grid YAML (they define the base runs) plus `factors: {factor: {variant: {key: value}}}`. A value `x<k>` multiplies the base run's value (`lr: x0.5`), and variants equal to their base recipe are skipped.
+
+```python
+from eo_edge_zoo import ablation as ab
+from eo_edge_zoo.grid import GridSpec, launch_runs
+
+spec = ab.AblationSpec.load("configs/ablation.yaml").with_rules(GridSpec.load("<out_dir>/tuned.yaml").rules)
+runs = spec.expand()          # base run + one run per variant, for every (backbone, init, seed)
+launch_runs(runs)             # same launcher as grids: resumable, one subprocess per run
+frame = ab.results(runs, spec.changed_keys)
+ab.delta_table(frame)         # Δ test top-1 vs the base run of the same seed, mean ± std over seeds
+ab.plot_curves(ab.curves(frame, "warmup"), ["lr", "grad_norm", "train_loss", "val_top1"])
+```
+
+`notebooks/recipe_ablation.ipynb` runs it and walks through each factor.
+
 ## Edge metrics
 
 ```bash
@@ -154,11 +185,11 @@ Which columns hold where: `params_M`, `macs_G`, `act_mem_MB` and the `orin_*_est
 
 > **The `orin_*_est_ms` columns are a model-ranking aid, not Jetson measurements.** They are uncalibrated: no number in this repo has been checked against a real Jetson yet. Use them to compare architectures against each other and to shortlist models; do not quote them as device latency. Measured on-device numbers will replace them (roadmap #16).
 
-How the estimate works: `edge.op_costs` records every kernel of one eager forward pass with its MACs and the elements it reads and writes (inputs, weights, outputs). `edge.roofline_ms` then sums, per kernel, the slower of compute time and memory time, plus a fixed launch overhead:
+How the estimate works: `edge_metrics.op_costs` records every kernel of one eager forward pass with its MACs and the elements it reads and writes (inputs, weights, outputs). `edge_metrics.roofline_ms` then sums, per kernel, the slower of compute time and memory time, plus a fixed launch overhead:
 
 `time = Σ max(MACs / (peak × compute_eff), bytes / (bandwidth × bw_eff)) + overhead`
 
-The target is `edge.ORIN_NANO_SUPER`: 8.4 T FP16 / 16.7 T INT8 dense tensor-core MAC/s, derived from NVIDIA's 67 sparse INT8 TOPS; 2.1 / 4.2 T MAC/s on CUDA cores, used for depthwise convolutions, which don't map to tensor cores; and 102 GB/s memory bandwidth. Bytes per element are 2 for FP16. For INT8, they are 1 for MAC ops and 2 for the rest (norms, softmax), which TensorRT usually keeps in FP16.
+The target is `edge_metrics.ORIN_NANO_SUPER`: 8.4 T FP16 / 16.7 T INT8 dense tensor-core MAC/s, derived from NVIDIA's 67 sparse INT8 TOPS; 2.1 / 4.2 T MAC/s on CUDA cores, used for depthwise convolutions, which don't map to tensor cores; and 102 GB/s memory bandwidth. Bytes per element are 2 for FP16. For INT8, they are 1 for MAC ops and 2 for the rest (norms, softmax), which TensorRT usually keeps in FP16.
 
 What it captures: at batch size 1 with ~100 GB/s, many layers are limited by memory traffic or launch overhead rather than MACs. That's why depthwise models such as MobileNetV3 and EfficientNet-B0 come out barely faster than ResNet-18 despite 5–10× fewer MACs, and why every model at 64 px is mostly overhead.
 

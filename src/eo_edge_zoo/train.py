@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from . import models, setup_logging, tracking
 from .checkpoint import save_checkpoint
-from .config import Aug, Mode, RunConfig, config_hash, load_config
+from .config import Aug, Mode, Optimizer, RunConfig, Sched, config_hash, load_config
 from .data import EVAL_BS, Data, train_subset
 from .linear_probe import run_lp
 from .results import FTMetrics, Metrics, ResultRow, log_row
@@ -30,20 +30,54 @@ log = logging.getLogger("eo_edge_zoo.train")  # not __name__, which is "__main__
 warnings.filterwarnings("ignore", ".*does not have many workers.*")
 
 
-def lr_lambda(step: int, warmup_steps: int, total: int) -> float:
-    """LR multiplier: linear warmup over `warmup_steps` steps, then cosine decay to 0 at step `total`."""
+def lr_lambda(step: int, warmup_steps: int, total: int, sched: Sched = Sched.COSINE) -> float:
+    """LR multiplier: linear warmup over `warmup_steps` steps, then `sched` (cosine or linear decay to 0 at step
+    `total`, or constant)."""
     if step < warmup_steps:
         return (step + 1) / warmup_steps
-    return 0.5 * (1 + math.cos(math.pi * (step - warmup_steps) / max(1, total - warmup_steps)))
+    progress = (step - warmup_steps) / max(1, total - warmup_steps)
+    if sched == Sched.CONSTANT:
+        return 1.0
+    if sched == Sched.LINEAR:
+        return max(0.0, 1 - progress)
+    return 0.5 * (1 + math.cos(math.pi * progress))
 
 
-def param_groups(model: nn.Module, wd: float) -> list[dict[str, Any]]:
-    """AdamW param groups: weight decay `wd` except on norm/bias (1-d) params, pos_embed and cls_token."""
+NO_DECAY_NAMES = ("*.bias", "*pos_embed", "*cls_token")  # plus every 1-d param (norm weights, layer scale)
+
+
+def param_groups(model: nn.Module, wd: float, wd_filter: bool = True, layer_decay: float = 1.0) -> list[dict[str, Any]]:
+    """Optimizer param groups with weight decay `wd`.
+
+    wd_filter: no weight decay on norm/bias (1-d) params, pos_embed and cls_token.
+    layer_decay < 1: timm's layer-wise groups, each with an "lr_scale" of layer_decay^(depth below the head).
+    """
+    if layer_decay < 1:
+        from timm.optim import param_groups_layer_decay
+        return param_groups_layer_decay(model, weight_decay=wd, layer_decay=layer_decay,
+                                        no_weight_decay_list=NO_DECAY_NAMES if wd_filter else (),
+                                        weight_decay_exclude_1d=wd_filter)
     decay, no_decay = [], []
     for name, param in model.named_parameters():
-        skip = param.ndim <= 1 or name.endswith((".bias", "pos_embed", "cls_token"))
+        skip = wd_filter and (param.ndim <= 1 or name.endswith((".bias", "pos_embed", "cls_token")))
         (no_decay if skip else decay).append(param)
     return [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+
+
+def make_optimizer(model: nn.Module, cfg: RunConfig) -> torch.optim.Optimizer:
+    """cfg.optimizer over param_groups(); each group's lr is cfg.lr times its layer-decay lr_scale."""
+    groups = param_groups(model, cfg.wd, cfg.wd_filter, cfg.layer_decay)
+    for group in groups:
+        group["lr"] = cfg.lr * group.get("lr_scale", 1.0)
+    if cfg.optimizer is Optimizer.SGD:
+        return torch.optim.SGD(groups, lr=cfg.lr, momentum=0.9, nesterov=True)
+    optimizer_class = torch.optim.Adam if cfg.optimizer is Optimizer.ADAM else torch.optim.AdamW
+    return optimizer_class(groups, lr=cfg.lr)
+
+
+def _norm(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+    """L2 norm of all tensors taken together, in fp32."""
+    return torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(t.float()) for t in tensors]))
 
 
 class FTModule(L.LightningModule):
@@ -60,6 +94,8 @@ class FTModule(L.LightningModule):
             torch.cuda.synchronize(self.device)
 
     def on_train_start(self):  # time only the train loop, not setup/teardown (same as eurosat_bakeoff.ipynb)
+        if self.cfg.diagnostics:  # starting weights, to log how far training moves them
+            self.init_params = {name: param.detach().clone() for name, param in self.model.named_parameters()}
         self._sync()
         self._start_time = time.perf_counter()
 
@@ -78,10 +114,30 @@ class FTModule(L.LightningModule):
 
     def training_step(self, batch, _):
         x, y = batch
-        loss = self.criterion(self(x), y)
+        logits = self(x)
+        loss = self.criterion(logits, y)
         self.last_loss = loss.detach()
         self.log("train_loss", loss, on_step=True, on_epoch=False, prog_bar=True)
+        if self.cfg.diagnostics:  # on augmented batches, as the model sees them
+            self.log("train_acc", (logits.argmax(1) == y).float().mean(), on_step=False, on_epoch=True)
         return loss
+
+    def on_before_optimizer_step(self, optimizer):
+        """Diagnostics: gradient norm before clipping (Lightning clips after this hook)."""
+        if self.cfg.diagnostics and self.global_step % self.trainer.log_every_n_steps == 0:
+            grads = [param.grad for param in self.model.parameters() if param.grad is not None]
+            self.log("grad_norm", _norm(grads), on_step=True, on_epoch=False)
+
+    def on_train_epoch_end(self):
+        """Diagnostics: weight drift ||w - w0|| / ||w0||, overall and split into 1-d (norm/bias) and other params."""
+        if not self.cfg.diagnostics:
+            return
+        params = dict(self.model.named_parameters())
+        for suffix, names in (("", list(params)), ("_1d", [n for n in params if params[n].ndim <= 1]),
+                              ("_nd", [n for n in params if params[n].ndim > 1])):
+            if names:
+                moved = _norm([params[n].detach() - self.init_params[n] for n in names])
+                self.log(f"weight_drift{suffix}", moved / _norm([self.init_params[n] for n in names]))
 
     def _eval_start(self):
         self.preds, self.targets = [], []
@@ -109,10 +165,10 @@ class FTModule(L.LightningModule):
 
     def configure_optimizers(self):
         cfg = self.cfg
-        optimizer = torch.optim.AdamW(param_groups(self.model, cfg.wd), lr=cfg.lr)
+        optimizer = make_optimizer(self.model, cfg)
         warmup_steps = max(1, int(cfg.warmup_frac * self.total_steps))
         scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, partial(lr_lambda, warmup_steps=warmup_steps, total=self.total_steps))
+            optimizer, partial(lr_lambda, warmup_steps=warmup_steps, total=self.total_steps, sched=cfg.sched))
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
 
 
@@ -124,7 +180,7 @@ def _loader(x: torch.Tensor, y: torch.Tensor, batch_size: int, train: bool, num_
 
 
 def _loggers(cfg: RunConfig) -> list | bool:
-    """FT curve loggers (per-step train_loss and lr; val acc if val_every) for out_dir/{runs,tb}/<hash> and/or W&B."""
+    """FT curve loggers (per-step train_loss and lr; val acc if val_every; diagnostics) for out_dir/{runs,tb}/<hash> and/or W&B."""
     loggers = []
     if cfg.curves:
         from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger

@@ -1,0 +1,57 @@
+# Recipe ablation (notebooks/recipe_ablation.ipynb): change one recipe setting at a time and see how each backbone reacts.
+# base / set / grid / rules define the base runs, as in a grid YAML. The notebook appends the per-pair rules of the
+# bake-off's tuned.yaml, so each pair starts from its best recipe on val. Each variant = base run + its overrides;
+# "x<k>" multiplies the base value. Variants equal to the base recipe are skipped.
+#   3 backbones x 2 seeds x (1 base + up to 27 variants) = up to 168 FT runs at 10% labels (epochs x2 runs take twice as long)
+base: default.yaml
+set:
+  mode: ft
+  frac: 0.1
+  val_every: 5            # val accuracy curve: 10 points over the 50 epochs
+  diagnostics: true       # grad norm, weight drift and train acc in runs/<hash>/metrics.csv (not part of the hash)
+  out_dir: "{WORK_DIR}/saved_models/eo_edge_zoo/eurosat/ablation"
+grid:
+  backbone: [resnet50, vit_s16, convnext_t]
+  init: [imagenet_rgb]    # the one init all three backbones share, so only the architecture differs
+  seed: [0, 1]
+factors:
+  optimizer:
+    adam_l2: {optimizer: adam}                         # same wd, but added to the gradient instead of decoupled
+    adam_no_wd: {optimizer: adam, wd: 0.0}
+    sgd_lr0.01: {optimizer: sgd, lr: 0.01, wd: 1.0e-4}  # SGD needs a much larger lr and smaller wd than AdamW
+    sgd_lr0.05: {optimizer: sgd, lr: 0.05, wd: 1.0e-4}
+  lr:
+    x0.25: {lr: x0.25}
+    x0.5: {lr: x0.5}
+    x2: {lr: x2}
+    x4: {lr: x4}
+  weight_decay:
+    wd0: {wd: 0.0}
+    wd_x4: {wd: x4}
+    on_all_params: {wd_filter: false}                   # also decay norm/bias, pos_embed, cls_token
+  warmup:
+    none: {warmup_frac: 0.0}
+    long_20pct: {warmup_frac: 0.2}
+  schedule:
+    constant: {sched: constant}
+    linear: {sched: linear}
+  layer_decay:
+    ld0.75: {layer_decay: 0.75}                         # lower layers get smaller lr (standard for ViT fine-tuning)
+  label_smoothing:
+    ls0: {label_smooth: 0.0}
+    ls0.2: {label_smooth: 0.2}
+  grad_clip:
+    no_clip: {clip: 0.0}
+  batch_size:
+    bs32: {bs: 32}                                      # same lr and epochs, so 2x the steps
+    bs128: {bs: 128}                                    # half the steps
+  augmentation:
+    none: {aug: none}
+  stochastic_depth:
+    dp0: {drop_path_rate: 0.0}
+    dp0.2: {drop_path_rate: 0.2}
+  epochs:
+    x0.5: {epochs: x0.5}
+    x2: {epochs: x2}
+  precision:
+    fp32: {precision: 32-true}

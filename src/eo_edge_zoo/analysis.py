@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from .config import MODE_KEYS
+from .config import MODE_KEYS, OMIT_IF_DEFAULT, RECIPE_DEFAULTS
 from .results import KEY
 
 GROUP = [k for k in KEY if k != "seed"] + ["in_chans"]  # one summary row per group; seeds averaged
@@ -25,6 +25,12 @@ def hparams(df: pd.DataFrame) -> pd.DataFrame:
     """Recipe values per row parsed from the `config` JSON (NaN for notebook rows). Run-key columns are dropped."""
     configs = [json.loads(config) if isinstance(config, str) else {} for config in df.config]
     recipe_values = pd.DataFrame(configs, index=df.index).drop(columns=KEY, errors="ignore")
+    # Keys left out of the config at their default (and absent in older rows) mean the default, not "unknown".
+    is_ft = df["mode"] == "ft" if "mode" in df else pd.Series(True, index=df.index)
+    for key in OMIT_IF_DEFAULT & set(recipe_values.columns):
+        default = RECIPE_DEFAULTS[key]
+        recipe_values[key] = recipe_values[key].where(recipe_values[key].notna() | ~is_ft,
+                                                      default.value if hasattr(default, "value") else default)
     return recipe_values.map(lambda value: json.dumps(value) if isinstance(value, (list, dict)) else value)  # hashable
 
 

@@ -15,9 +15,13 @@ precision: bf16-mixed
 # FT
 epochs: null            # null -> epochs_by_frac[frac]
 epochs_by_frac: {0.01: 200, 0.1: 50, 1.0: 15}
+optimizer: adamw        # adamw | adam (wd as L2) | sgd (momentum 0.9, Nesterov, wd as L2)
 lr: 2.0e-4
-wd: 0.05                # no wd on norm/bias/pos_embed/cls_token
-warmup_frac: 0.05       # linear warmup -> cosine
+wd: 0.05
+wd_filter: true         # true: no wd on norm/bias/pos_embed/cls_token; false: wd on every param
+layer_decay: 1.0        # <1: layer-wise LR decay (lr * layer_decay^depth below the head); 1 = off
+warmup_frac: 0.05       # linear warmup, then `sched`
+sched: cosine           # cosine | linear | constant
 label_smooth: 0.1
 clip: 1.0
 bs: 64
@@ -39,6 +43,7 @@ results_csv: null       # null -> out_dir/results.csv
 accelerator: auto
 num_workers: 0          # data in RAM, prep on GPU
 progress: true
+diagnostics: false       # FT: + grad norm, weight drift from init, train acc in runs/<hash>/metrics.csv
 curves: true            # FT: out_dir/runs/<hash>/metrics.csv
 tensorboard: false      # FT: + out_dir/tb/<hash> (needs tensorboard)
 save_ckpt: false        # FT: weights -> out_dir/ckpt/<hash>.pt (needed for ONNX / INT8 export; ~100 MB for RN50)
