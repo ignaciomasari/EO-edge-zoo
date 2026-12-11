@@ -16,7 +16,7 @@ GROUP = [k for k in KEY if k != "seed"] + ["in_chans"]  # one summary row per gr
 log = logging.getLogger(__name__)
 BENCH_COLS = ["params_M", "infer_ips", "infer_mem_MB", "train_ips", "train_mem_MB"]  # bench.csv columns
 EDGE_KEY = ["backbone", "in_chans", "img_size"]
-QUANT_GROUP = ["backbone", "init", "frac", "in_chans", "img_size", "calib_method", "calib_n"]  # quant_table rows
+QUANT_GROUP = ["backbone", "init", "frac", "in_chans", "img_size", "quant_config"]  # quant_table rows
 EDGE_COLS = ["params_M", "macs_G", "act_mem_MB", "orin_fp16_est_ms", "orin_int8_est_ms", "ort_ms",
              "ort_p95_ms"]  # edge.csv metrics
 

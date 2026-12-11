@@ -37,7 +37,9 @@ Then use `backbone=effnet_b0` in a config or grid; the benchmark and edge metric
 | module (`src/eo_edge_zoo/`) | role |
 |---|---|
 | `tasks/` | `Task` / `ClassificationTask`, registry (`get_task`), `EuroSAT` |
-| `quantize.py` | checkpoint → ONNX FP32 → INT8 (ORT static PTQ, QDQ) → test accuracy, size, CPU latency → `quant.csv` |
+| `quantize.py` | checkpoint → ONNX FP32 → INT8 (ORT static PTQ, QDQ, one `QuantConfig`: calibration, op set, calib draw, SQNR-based layer exclusion) → val/test accuracy, size, CPU latency → `quant.csv` |
+| `quant_ablation.py` | staged INT8 PTQ ablation (`QuantAblationSpec`, `Planner`, selection on val), tables and plots → `quant_ablation.csv` |
+| `ablation.py` | one-factor recipe ablation (`AblationSpec`), Δ tables and training-curve plots |
 | `tracking.py` | optional W&B mirror: `start` (before training), `lightning_logger` (FT curves), `finish` (summary) |
 | `config.py` | `RunConfig`, `Mode` / `Init` / `Aug` enums, `load_config`, `config_hash` |
 | `bands.py`, `data.py` | Sentinel-2 band order; stratified label subsets (same subset for every model at a given fraction and seed), batching |

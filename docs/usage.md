@@ -91,28 +91,59 @@ ckpt.metrics["top1_test"]                                         # accuracy as 
 
 ```bash
 python -m eo_edge_zoo.quantize <out_dir>/ckpt                       # every checkpoint -> <out_dir>/quant.csv + <out_dir>/onnx/
-python -m eo_edge_zoo.quantize <out_dir>/ckpt --method percentile   # other calibration (minmax | percentile | entropy), kept alongside
+python -m eo_edge_zoo.quantize <out_dir>/ckpt --method percentile --percentile 99.99 --ops compute   # another config, kept alongside
+python -m eo_edge_zoo.quantize <out_dir>/ckpt --exclude-k 3         # keep the 3 most damaged layers in float
 python -m eo_edge_zoo.quantize <out_dir>/ckpt --out q.csv --onnx-dir onnx_q/ --threads 4
 ```
 
+One quantization = a checkpoint + a `QuantConfig`, named `<calibration>_<op set>_n<calib_n>_s<calib_seed>_k<exclude_k>` (e.g. `p99.99_compute_n256_s0_k0`):
+
+| option | values |
+|---|---|
+| `--method`, `--percentile` | `minmax` (range = max\|x\|), `percentile` (clip \|x\| at the percentile, default 99.999), `entropy` (KL-optimal clip) |
+| `--ops` | `all`: Q/DQ on inputs and outputs of every op ONNX Runtime can quantize (its default). `compute`: Q/DQ only on the inputs of `Conv` / `MatMul` / `Gemm`, TensorRT's placement; norms, activations, softmax and residual adds read float |
+| `--calib-n` | number of train images for calibration (default 256) |
+| `--calib-seed` | seed of the calibration draw (default 0, the same draw for every checkpoint), or `ckpt` for the checkpoint's training seed (how quant.csv rows were made before this option existed) |
+| `--exclude-k` | measure the SQNR of every quantized activation tensor of the `k=0` model on 16 calibration images (saved as `<int8 file>_sqnr.csv`) and keep the ops around the k worst tensors in float |
+
 Per checkpoint (from `save_ckpt=true` runs):
-1. **Export:** FP32 ONNX of the model alone (dynamo exporter, opset 18, dynamic batch), weights in one file: `onnx/<hash>_fp32.onnx`. Band selection, scaling, resize and normalisation stay outside the graph (`models.prep`), so FP32 and INT8 get identical inputs.
-2. **Quantize:** ONNX Runtime static post-training quantization (`onnx/<hash>_int8_<method>_n<calib_n>.onnx`): QDQ format, per-channel symmetric INT8 weights, symmetric INT8 activations, which is what TensorRT expects. Activation ranges are calibrated on `--calib-n` (default 256) seeded samples from the **train** split; the test split is never used for calibration.
-3. **Evaluate:** both models on the full test split, plus CPU latency at batch size 1 (ONNX Runtime CPU provider, `--threads`, default 1).
+1. **Export:** FP32 ONNX of the model alone (dynamo exporter, opset 18, dynamic batch), weights in one file: `onnx/<hash>_fp32.onnx`. Band selection, scaling, resize and normalisation stay outside the graph (`models.prep`), so FP32 and INT8 get identical inputs. The export and its val/test predictions (`<hash>_fp32_preds.npz`) are made once and reused by every later config.
+2. **Quantize:** ONNX Runtime static post-training quantization (`onnx/<hash>_int8_<config>.onnx`): QDQ format, per-channel symmetric INT8 weights, symmetric INT8 activations, which is what TensorRT expects. Activation ranges are calibrated on seeded samples from the **train** split, one batch at a time (memory stays bounded for the histogram methods); val and test are never used for calibration.
+3. **Evaluate:** both models on the full val and test splits, plus CPU latency at batch size 1 (ONNX Runtime CPU provider, `--threads`, default 1; `--latency-iters 0` skips it).
 
 | column | meaning |
 |---|---|
+| `quant_config`, `calib_method`, `calib_percentile`, `quant_ops`, `calib_n`, `calib_seed`, `exclude_k` | the config (`calib_seed` empty = checkpoint seed) |
+| `excluded_nodes` | `;`-joined ONNX node names kept in float (`exclude_k > 0`) |
 | `top1_test_torch` | test top-1 logged by the training run (PyTorch) |
+| `top1_val_fp32`, `top1_val_int8` | val top-1 of the FP32 and INT8 ONNX models, for choosing a config |
 | `top1_test_fp32`, `top1_test_int8` | test top-1 of the FP32 and INT8 ONNX models. FP32 should match `top1_test_torch` |
-| `int8_drop_pp` | FP32 − INT8, percentage points (positive = INT8 worse) |
+| `int8_drop_pp` | FP32 − INT8 on test, percentage points (positive = INT8 worse) |
 | `int8_agree` | share of test images where INT8 predicts the same class as FP32 |
 | `fp32_MB`, `int8_MB` | ONNX file sizes |
 | `ort_fp32_ms`, `ort_int8_ms`, `ort_threads`, `cpu` | median batch-1 CPU latency and where it was measured |
-| `status` | `ok`, or `<stage> failed: <error>` (stages: prep, export, fp32 eval, quantize, int8 eval, latency) |
+| `status` | `ok`, or `<stage> failed: <error>` (stages: prep, export, fp32 eval, quantize, sensitivity, int8 eval, latency) |
 
-A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. One quantization = (checkpoint, `calib_method`, `calib_n`): re-running skips those with an `ok` row and retries failed ones, and another method or sample count adds new rows next to the old ones. `quantize.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and calibration. Test images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
+A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. Re-running skips (checkpoint, `quant_config`) pairs with an `ok` row and retries failed ones; another config adds new rows next to the old ones. A `quant.csv` written before the config columns existed is rewritten in the new schema on the next run (its rows keep `all` ops, no exclusion, checkpoint-seed draws). `quantize.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and config. Images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
 
 INT8 CPU latency shows ONNX Runtime's INT8 kernels on this CPU, not Jetson speed. The INT8 model is the input for TensorRT on the device (roadmap #16).
+
+## INT8 quantization ablation
+
+```bash
+python -m eo_edge_zoo.quant_ablation --stage factorial --dry-run   # list pending quantizations
+for s in factorial calib_n exclude leave_one_out calib_seed; do python -m eo_edge_zoo.quant_ablation --stage $s || break; done
+```
+
+`configs/quant_ablation.yaml` + `eo_edge_zoo.quant_ablation`, analysed in `notebooks/quant_ablation.ipynb`. It finds a PTQ recipe per backbone for the bake-off's export checkpoints and measures what each part contributes. Stages, in order, each on every checkpoint:
+
+1. `factorial`: every calibration (minmax, percentile 99.9 / 99.99 / 99.999, entropy) × op set (all, compute).
+2. `calib_n`: the best factorial config with 1 024 calibration images.
+3. `exclude`: the best so far with the k = 1, 3 lowest-SQNR tensors kept in float.
+4. `leave_one_out`: the final config with each fix set back to the baseline value.
+5. `calib_seed`: the baseline and the final config with two more calibration draws (spread across draws vs across checkpoints).
+
+"Best" = highest mean **val** INT8 top-1 over the backbone's checkpoints (both inits pooled); test is only reported. `quant_ablation.pair_best_table` shows, per (backbone, init), what choosing per init instead would have given on val and test. A stage refuses to start until every quantization of the earlier stages has a row. Results go to `quant_ablation.csv` next to `ckpt/` (same columns as `quant.csv`), ONNX files to the shared `onnx/` directory.
 
 ## Experiment tracking (W&B, optional)
 

@@ -84,7 +84,8 @@ def test_cli_writes_one_row_per_checkpoint_with_fp32_and_int8_accuracy(checkpoin
     assert saved.int8_drop_pp == pytest.approx(100 * (saved.top1_test_fp32 - saved.top1_test_int8))
     assert 0 <= saved.int8_agree <= 1 and saved.int8_MB < saved.fp32_MB and saved.calib_n == 16
     assert saved.ort_fp32_ms > 0 and saved.ort_int8_ms > 0
-    for name in ("fp32", "int8_minmax_n16"):
+    assert saved.top1_val_fp32 > 0 and 0 <= saved.top1_val_int8 <= 1 and saved.quant_config == "minmax_all_n16_s0_k0"
+    for name in ("fp32", "int8_minmax_all_n16_s0_k0"):
         assert (out_dir / "onnx" / f"{row['config_hash']}_{name}.onnx").is_file()
 
 
@@ -95,9 +96,13 @@ def test_rerun_skips_done_checkpoints(checkpoint_dir, monkeypatch):
     cli(out_dir, data)
     assert len(pd.read_csv(out_dir / "quant.csv")) == 1
     monkeypatch.undo()
-    cli(out_dir, data, "--method", "percentile")  # other calibration = new quantization, kept side by side
+    # another config = new quantization, kept side by side; the FP32 export and predictions are reused
+    monkeypatch.setattr(quantize, "export_fp32", lambda *a, **k: pytest.fail("FP32 export not reused"))
+    cli(out_dir, data, "--method", "percentile")
     df = quantize.read_quant(str(out_dir / "quant.csv"))
     assert sorted(df.calib_method) == ["minmax", "percentile"] and (df.status == "ok").all()
+    assert df.set_index("calib_method").calib_percentile.percentile == quantize.DEFAULT_PERCENTILE
+    assert df.top1_test_fp32.nunique() == 1
     assert len(list((out_dir / "onnx").glob("*_int8_*.onnx"))) == 2
 
 
@@ -133,3 +138,116 @@ def test_numeric_looking_hash_survives_csv_roundtrip(tmp_path):
     pd.DataFrame([dict.fromkeys(quantize.QUANT_COLS) | dict(config_hash="0123456789", calib_method="minmax",
                                                           calib_n=256, status="ok")]).to_csv(path, index=False)
     assert quantize.read_quant(path).config_hash.tolist() == ["0123456789"]
+
+
+def test_quant_config_names_parse_and_roundtrip():
+    qcfg = quantize.QuantConfig.from_calib("p99.99", ops="compute", calib_n=1024, calib_seed=2, exclude_k=3)
+    assert (qcfg.method, qcfg.percentile, qcfg.calib) == ("percentile", 99.99, "p99.99")
+    assert qcfg.name == "p99.99_compute_n1024_s2_k3" and qcfg.op_types == ["Conv", "MatMul", "Gemm"]
+    assert quantize.QuantConfig.from_row(qcfg.columns()) == qcfg
+    legacy = quantize.QuantConfig(calib_seed=None)
+    assert legacy.name == "minmax_all_n256_sckpt_k0" and quantize.QuantConfig.from_row(legacy.columns()) == legacy
+    assert quantize.QuantConfig("percentile").percentile == quantize.DEFAULT_PERCENTILE
+    for bad in (dict(method="kl"), dict(ops="some"), dict(method="minmax", percentile=99.0), dict(exclude_k=-1)):
+        with pytest.raises(ValueError):
+            quantize.QuantConfig(**bad)
+
+
+def readers_of_dequantized(path):
+    """op types of the (non Q/DQ) nodes that read a DequantizeLinear output, by node name."""
+    graph = onnx.load(path).graph
+    dequantized = {node.output[0] for node in graph.node if node.op_type == "DequantizeLinear"}
+    return {node.name: node.op_type for node in graph.node
+            if node.op_type not in ("QuantizeLinear", "DequantizeLinear") and set(node.input) & dequantized}
+
+
+def quantized_tensors(path):
+    return {node.input[0] for node in onnx.load(path).graph.node if node.op_type == "QuantizeLinear"}
+
+
+def toy_onnx(tmp_path):
+    model = trained_toy_net()
+    return quantize.export_fp32(model, separable()[0][:1], str(tmp_path / "m_fp32.onnx")), separable(seed=2)[0][:64].numpy()
+
+
+def test_compute_ops_only_quantizes_conv_matmul_gemm_inputs(tmp_path):
+    fp32, calib = toy_onnx(tmp_path)
+    int8 = quantize.quantize_int8(fp32, str(tmp_path / "m_int8.onnx"), calib, "entropy",
+                                  op_types=["Conv", "MatMul", "Gemm"])
+    ops = set(readers_of_dequantized(int8).values())
+    assert ops and ops <= {"Conv", "MatMul", "Gemm"}
+
+
+def test_sqnr_ranks_quantized_tensors_and_excluding_their_readers_keeps_them_float(tmp_path):
+    fp32, calib = toy_onnx(tmp_path)
+    int8 = quantize.quantize_int8(fp32, str(tmp_path / "m_int8.onnx"), calib)
+    sqnr = quantize.activation_sqnr(int8, calib[:8], batch_size=3)
+    assert len(sqnr) >= 2 and sqnr.sqnr_db.is_monotonic_increasing
+    assert (sqnr.sqnr_db > 10).all()  # 8-bit rounding of a calibrated range: far above noise level
+    readers = readers_of_dequantized(int8)
+    assert {name for names in sqnr.consumers if names for name in names.split(";")} <= set(readers)
+    worst = sqnr[sqnr.consumers != ""].iloc[0]
+    assert set(quantize.worst_nodes(sqnr, 1)) == set(worst.consumers.split(";"))
+    excluded = quantize.worst_nodes(sqnr, 1, producers=True)  # all ops: the producer quantizes its output too
+    assert worst.tensor in quantized_tensors(int8)
+    kept = quantize.quantize_int8(fp32, str(tmp_path / "m_int8_x1.onnx"), calib, nodes_to_exclude=excluded)
+    assert worst.tensor not in quantized_tensors(kept)
+
+
+def test_calibration_seed_changes_the_draw_and_none_follows_the_checkpoint_seed(checkpoint_dir):
+    out_dir, data, _ = checkpoint_dir
+    assert not (quantize.calib_idx(data, 8, seed=0) == quantize.calib_idx(data, 8, seed=1)).all()
+    assert (quantize.calib_idx(data, 16, seed=3)[:8] == quantize.calib_idx(data, 8, seed=3)).all()  # nested draws
+    cli(out_dir, data, "--calib-seed", "ckpt")
+    cli(out_dir, data, "--calib-seed", "1")
+    df = quantize.read_quant(str(out_dir / "quant.csv"))
+    assert sorted(df.quant_config) == ["minmax_all_n16_s1_k0", "minmax_all_n16_sckpt_k0"]
+    assert df.calib_seed.isna().sum() == 1
+
+
+def test_exclude_k_keeps_worst_layers_float_and_saves_sqnr(checkpoint_dir):
+    out_dir, data, row = checkpoint_dir
+    cli(out_dir, data, "--ops", "compute", "--exclude-k", "2")
+    saved = quantize.read_quant(str(out_dir / "quant.csv")).iloc[0]
+    assert saved.status == "ok" and saved.exclude_k == 2 and saved.quant_ops == "compute"
+    excluded = saved.excluded_nodes.split(";")
+    onnx_dir = out_dir / "onnx"
+    plain = onnx_dir / f"{row['config_hash']}_int8_minmax_compute_n16_s0_k0.onnx"
+    assert plain.is_file() and (onnx_dir / f"{plain.stem}_sqnr.csv").is_file()
+    kept = onnx_dir / f"{row['config_hash']}_int8_minmax_compute_n16_s0_k2.onnx"
+    worst = pd.read_csv(onnx_dir / f"{plain.stem}_sqnr.csv").dropna(subset=["consumers"]).tensor.head(2)
+    assert len(excluded) >= 2 and len(worst) == 2
+    assert set(worst) <= quantized_tensors(str(plain)) and not set(worst) & quantized_tensors(str(kept))
+
+
+def test_old_quant_csv_is_migrated_and_keeps_its_rows(checkpoint_dir):
+    out_dir, data, _ = checkpoint_dir
+    old_cols = ["config_hash", "task", "backbone", "init", "frac", "seed", "in_chans", "img_size", "calib_n",
+                "calib_method", "top1_test_torch", "top1_test_fp32", "top1_test_int8", "int8_drop_pp", "int8_agree",
+                "fp32_MB", "int8_MB", "ort_fp32_ms", "ort_int8_ms", "ort_threads", "cpu", "status"]
+    pd.DataFrame([dict.fromkeys(old_cols) | dict(config_hash="0123456789", calib_method="percentile", calib_n=256,
+                                                 seed=2, top1_test_int8=0.5, status="ok")]).to_csv(
+        out_dir / "quant.csv", index=False)
+    legacy = quantize.read_quant(str(out_dir / "quant.csv")).iloc[0]
+    assert (legacy.quant_config, legacy.quant_ops, legacy.calib_percentile) == (
+        "p99.999_all_n256_sckpt_k0", "all", quantize.DEFAULT_PERCENTILE)
+    cli(out_dir, data)
+    assert list(pd.read_csv(out_dir / "quant.csv", nrows=0).columns) == quantize.QUANT_COLS
+    assert list(pd.read_csv(out_dir / "quant.csv.bak").columns) == old_cols  # original kept
+    df = quantize.read_quant(str(out_dir / "quant.csv"))
+    assert len(df) == 2 and df.set_index("config_hash").top1_test_int8["0123456789"] == 0.5
+
+
+def test_calibration_in_strides_gives_the_same_minmax_ranges_as_one_pass(tmp_path, monkeypatch):
+    fp32, calib = toy_onnx(tmp_path)
+    strided = quantize.quantize_int8(fp32, str(tmp_path / "strided.onnx"), calib, batch_size=8)
+    monkeypatch.setattr(quantize._CalibReader, "__len__", lambda self: 1)  # one stride holding every batch
+    monkeypatch.setattr(quantize._CalibReader, "set_range",
+                        lambda self, start_index, end_index: setattr(self, "_next", iter(self.batches)))
+    one_pass = quantize.quantize_int8(fp32, str(tmp_path / "one_pass.onnx"), calib, batch_size=8)
+    scales = lambda path: {i.name: onnx.numpy_helper.to_array(i) for i in onnx.load(path).graph.initializer
+                           if i.name.endswith("_scale")}
+    expected = scales(one_pass)
+    assert expected and scales(strided).keys() == expected.keys()
+    for name, value in scales(strided).items():
+        assert value == pytest.approx(expected[name]), name

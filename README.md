@@ -13,7 +13,7 @@ What the harness does:
 - **Fine-tune or linear probe:** fine-tuning uses Lightning; linear probes train a linear head on cached frozen features.
 - **Recipe tuning on validation data:** a sweep picks the best recipe per (backbone, init) on val and writes a new grid that applies it.
 - **Edge proxy metrics:** params, MACs, peak activation memory, CPU ONNX Runtime FP32 latency and a roofline estimate of Jetson Orin Nano latency, at batch size 1, per (backbone, input bands, image size). The Jetson numbers are **estimates for ranking models, not measurements**, and are not yet calibrated on a device; see [the disclaimer](docs/usage.md#jetson-latency-estimate-disclaimer).
-- **INT8 with accuracy:** each fine-tuned checkpoint is exported to ONNX, quantized to INT8 (static, calibrated on train data, QDQ format for TensorRT) and re-tested, giving the accuracy drop, prediction agreement, file size and CPU latency per model.
+- **INT8 with accuracy:** each fine-tuned checkpoint is exported to ONNX, quantized to INT8 (static, calibrated on train data, symmetric QDQ format for TensorRT) and re-tested, giving the accuracy drop, prediction agreement, file size and CPU latency per model. An ablation (`notebooks/quant_ablation.ipynb`) chooses the PTQ recipe per backbone on val: calibration method × quantized op set, calibration size, layers kept in float by SQNR, and calibration-draw variance.
 - **Optional W&B mirror:** `wandb=true` streams fine-tune curves and logs each run's recipe and final metrics to Weights & Biases, named by the run's hash; `results.csv` stays the source of truth.
 - **Analysis:** seed-averaged tables, seed-paired deltas, FT − LP gaps and accuracy-vs-throughput or accuracy-vs-latency Pareto plots.
 
@@ -62,7 +62,7 @@ python -m eo_edge_zoo.grid configs/grid.yaml --dry-run                          
 
 ## Documentation
 
-- [Usage](docs/usage.md): configs and single runs, grids, saving weights, INT8 export, experiment tracking, recipe tuning, edge metrics, analysis
+- [Usage](docs/usage.md): configs and single runs, grids, saving weights, INT8 export and its ablation, experiment tracking, recipe tuning, edge metrics, analysis
 - [Extending](docs/extending.md): adding a task or backbone, code layout, tests
 - [Licenses](docs/licenses.md): pretrained weights and datasets
 
