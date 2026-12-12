@@ -454,6 +454,7 @@ def quantize_jobs(jobs: Sequence[tuple[str, QuantConfig]], out: str, data: Mappi
             datasets[task] = get_task(task).load(RunConfig(task=task).data_root)
         return datasets[task]
     for number, (path, qcfg) in enumerate(todo, 1):
+        log.info("[%d/%d] %s %s ...", number, len(todo), os.path.basename(path), qcfg.name)
         row = quant_checkpoint(path, data_for, onnx_dir, qcfg, **kwargs)
         append_csv(out, pd.DataFrame([row]).reindex(columns=QUANT_COLS))
         log.info("[%d/%d] %s %s seed=%s %s: test fp32 %.4f -> int8 %.4f (%s)", number, len(todo), row["backbone"],

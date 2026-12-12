@@ -132,7 +132,7 @@ INT8 CPU latency shows ONNX Runtime's INT8 kernels on this CPU, not Jetson speed
 
 ```bash
 python -m eo_edge_zoo.quant_ablation --stage factorial --dry-run   # list pending quantizations
-for s in factorial calib_n exclude leave_one_out calib_seed; do python -m eo_edge_zoo.quant_ablation --stage $s || break; done
+for s in factorial calib_n exclude leave_one_out calib_seed; do python -u -m eo_edge_zoo.quant_ablation --stage $s || break; done
 ```
 
 `configs/quant_ablation.yaml` + `eo_edge_zoo.quant_ablation`, analysed in `notebooks/quant_ablation.ipynb`. It finds a PTQ recipe per backbone for the bake-off's export checkpoints and measures what each part contributes. Stages, in order, each on every checkpoint:
