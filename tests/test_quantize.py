@@ -231,11 +231,35 @@ def test_old_quant_csv_is_migrated_and_keeps_its_rows(checkpoint_dir):
     legacy = quantize.read_quant(str(out_dir / "quant.csv")).iloc[0]
     assert (legacy.quant_config, legacy.quant_ops, legacy.calib_percentile) == (
         "p99.999_all_n256_sckpt_k0", "all", quantize.DEFAULT_PERCENTILE)
+    assert (legacy.ort_device, legacy.calib_batch) == ("cpu", 16)  # how rows were made before these columns
     cli(out_dir, data)
     assert list(pd.read_csv(out_dir / "quant.csv", nrows=0).columns) == quantize.QUANT_COLS
     assert list(pd.read_csv(out_dir / "quant.csv.bak").columns) == old_cols  # original kept
     df = quantize.read_quant(str(out_dir / "quant.csv"))
     assert len(df) == 2 and df.set_index("config_hash").top1_test_int8["0123456789"] == 0.5
+
+
+def test_unknown_or_unavailable_device_is_refused_before_any_job(checkpoint_dir, monkeypatch):
+    import onnxruntime as ort
+
+    with pytest.raises(ValueError):
+        quantize.ort_providers("tpu")
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    out_dir, data, _ = checkpoint_dir
+    with pytest.raises(RuntimeError, match="onnxruntime-gpu"):
+        cli(out_dir, data, "--device", "cuda")
+    assert not (out_dir / "quant.csv").exists()
+
+
+def test_calibration_batch_size_leaves_minmax_ranges_unchanged(tmp_path):
+    fp32, calib = toy_onnx(tmp_path)
+    scales = lambda path: {i.name: onnx.numpy_helper.to_array(i) for i in onnx.load(path).graph.initializer
+                           if i.name.endswith("_scale")}
+    small = scales(quantize.quantize_int8(fp32, str(tmp_path / "bs4.onnx"), calib, batch_size=4))
+    large = scales(quantize.quantize_int8(fp32, str(tmp_path / "bs16.onnx"), calib, batch_size=16))
+    assert small and small.keys() == large.keys()
+    for name, value in small.items():
+        assert value == pytest.approx(large[name]), name
 
 
 def test_calibration_in_strides_gives_the_same_minmax_ranges_as_one_pass(tmp_path, monkeypatch):
@@ -251,3 +275,64 @@ def test_calibration_in_strides_gives_the_same_minmax_ranges_as_one_pass(tmp_pat
     assert expected and scales(strided).keys() == expected.keys()
     for name, value in scales(strided).items():
         assert value == pytest.approx(expected[name]), name
+
+
+def test_modelopt_config_is_named_validated_and_roundtrips():
+    qcfg = quantize.QuantConfig(engine="modelopt", calib_n=64)
+    assert (qcfg.effective_bits, qcfg.ops, qcfg.name) == (quantize.DEFAULT_EFFECTIVE_BITS, "compute", "mtq_b8.5_n64_s0")
+    assert quantize.QuantConfig.from_row(qcfg.columns()) == qcfg
+    assert quantize.QuantConfig().name == "minmax_all_n256_s0_k0"  # ort default unchanged
+    for bad in (dict(engine="trt"), dict(effective_bits=9.0), dict(engine="modelopt", effective_bits=4.0),
+                dict(engine="modelopt", method="entropy"), dict(engine="modelopt", exclude_k=1)):
+        with pytest.raises(ValueError):
+            quantize.QuantConfig(**bad)
+
+
+def bn_toy_net():
+    """Conv -> BN -> ReLU -> Linear, trained on separable() with BN statistics updated."""
+    x, y = separable()
+    model = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.BatchNorm2d(8), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
+                          nn.Flatten(), nn.Linear(8, 2))
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+    for _ in range(200):
+        optimizer.zero_grad()
+        nn.functional.cross_entropy(model(x), y).backward()
+        optimizer.step()
+    return model.eval()
+
+
+def test_fold_batchnorm_keeps_outputs_and_leaves_model_alone():
+    model, x = bn_toy_net(), separable(seed=1)[0]
+    folded = quantize.fold_batchnorm(model)
+    assert not any(isinstance(m, nn.BatchNorm2d) for m in folded.modules())
+    assert any(isinstance(m, nn.BatchNorm2d) for m in model.modules())  # original untouched
+    with torch.no_grad():
+        assert torch.allclose(folded(x), model(x), atol=1e-5)
+
+
+def test_modelopt_int8_is_qdq_and_keeps_predictions(tmp_path):
+    pytest.importorskip("modelopt.torch.quantization")
+    model, (x, y) = bn_toy_net(), separable(seed=1)
+    calib_x, calib_y = separable(seed=2)
+    path = str(tmp_path / "m_mtq.onnx")
+    float_layers = quantize.quantize_modelopt(model, calib_x[:64].numpy(), calib_y[:64], path, effective_bits=8.0)
+    assert float_layers == []  # 8 bits: every conv/linear in INT8
+    ops = [node.op_type for node in onnx.load(path).graph.node]
+    assert {"QuantizeLinear", "DequantizeLinear"} <= set(ops) and "BatchNormalization" not in ops
+    preds = quantize.predict(path, x.numpy())
+    with torch.no_grad():
+        assert (preds == model(x).argmax(1).numpy()).mean() >= 0.95
+    assert (preds == y.numpy()).mean() >= 0.9
+    all_float = quantize.quantize_modelopt(model, calib_x[:64].numpy(), calib_y[:64], str(tmp_path / "f.onnx"), 16.0)
+    assert len(all_float) == 2  # 16 bits: nothing has to be quantized
+
+
+def test_cli_modelopt_engine_adds_its_own_row(checkpoint_dir):
+    pytest.importorskip("modelopt.torch.quantization")
+    out_dir, data, row = checkpoint_dir
+    cli(out_dir, data, "--engine", "modelopt", "--effective-bits", "9")
+    saved = quantize.read_quant(str(out_dir / "quant.csv")).iloc[0]
+    assert (saved.status, saved.quant_engine, saved.effective_bits, saved.quant_config) == (
+        "ok", "modelopt", 9.0, "mtq_b9_n16_s0")
+    assert 0 <= saved.top1_test_int8 <= 1 and saved.ort_int8_ms > 0
+    assert (out_dir / "onnx" / f"{row['config_hash']}_int8_mtq_b9_n16_s0.onnx").is_file()

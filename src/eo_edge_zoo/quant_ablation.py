@@ -52,6 +52,8 @@ class QuantAblationSpec:
     calib_seeds: list[int] = field(default_factory=list)
     threads: int = 1
     latency_iters: int = 20
+    device: str = "cpu"  # where ORT calibrates and scores (quantize.DEVICES)
+    calib_batch: int = q.CALIB_BS
 
     @classmethod
     def load(cls, path: str) -> "QuantAblationSpec":
@@ -68,7 +70,8 @@ class QuantAblationSpec:
         factorial = raw["factorial"]
         spec = cls(ckpt_dir, out, onnx_dir, baseline, list(factorial["calib"]), list(factorial["ops"]),
                    list(raw.get("calib_n") or []), list(raw.get("exclude_k") or []),
-                   list(raw.get("calib_seeds") or []), raw.get("threads", 1), raw.get("latency_iters", 20))
+                   list(raw.get("calib_seeds") or []), raw.get("threads", 1), raw.get("latency_iters", 20),
+                   raw.get("device", "cpu"), raw.get("calib_batch", q.CALIB_BS))
         if baseline.exclude_k or baseline not in spec.factorial_configs():
             raise ValueError(f"baseline {baseline.name} must be a factorial cell with exclude_k 0")
         return spec
@@ -212,7 +215,8 @@ class Planner:
             log.info("stage %s: %d quantizations, %d to do", stage, len(jobs), len(todo))
             return pd.DataFrame([dict(config_hash=_hash(path), quant_config=qcfg.name) for path, qcfg in todo])
         return q.quantize_jobs(jobs, self.spec.out, onnx_dir=self.spec.onnx_dir, threads=self.spec.threads,
-                               latency_iters=self.spec.latency_iters)
+                               latency_iters=self.spec.latency_iters, device=self.spec.device,
+                               calib_batch=self.spec.calib_batch)
 
 
 # --- analysis (test metric unless stated; selection used val only)

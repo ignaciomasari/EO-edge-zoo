@@ -21,6 +21,7 @@ tb = ["tensorboard"]
 nb = ["matplotlib", "tabulate"]  # analysis notebook
 edge = ["onnx", "onnxscript", "onnxruntime"]  # ONNX export + CPU latency
 track = ["wandb"]                # optional W&B mirror (wandb=true)
+modelopt = ["nvidia-modelopt>=0.49"]  # quantize --engine modelopt (mixed INT8/float search)
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

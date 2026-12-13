@@ -94,6 +94,7 @@ python -m eo_edge_zoo.quantize <out_dir>/ckpt                       # every chec
 python -m eo_edge_zoo.quantize <out_dir>/ckpt --method percentile --percentile 99.99 --ops compute   # another config, kept alongside
 python -m eo_edge_zoo.quantize <out_dir>/ckpt --exclude-k 3         # keep the 3 most damaged layers in float
 python -m eo_edge_zoo.quantize <out_dir>/ckpt --out q.csv --onnx-dir onnx_q/ --threads 4
+python -m eo_edge_zoo.quantize <out_dir>/ckpt --engine modelopt --effective-bits 8.5   # ModelOpt picks INT8/float per layer
 ```
 
 One quantization = a checkpoint + a `QuantConfig`, named `<calibration>_<op set>_n<calib_n>_s<calib_seed>_k<exclude_k>` (e.g. `p99.99_compute_n256_s0_k0`):
@@ -104,6 +105,8 @@ One quantization = a checkpoint + a `QuantConfig`, named `<calibration>_<op set>
 | `--ops` | `all`: Q/DQ on inputs and outputs of every op ONNX Runtime can quantize (its default). `compute`: Q/DQ only on the inputs of `Conv` / `MatMul` / `Gemm`, TensorRT's placement; norms, activations, softmax and residual adds read float |
 | `--calib-n` | number of train images for calibration (default 256) |
 | `--calib-seed` | seed of the calibration draw (default 0, the same draw for every checkpoint), or `ckpt` for the checkpoint's training seed (how quant.csv rows were made before this option existed) |
+| `--engine` | `ort` (default): ONNX Runtime PTQ, as below. `modelopt`: see [ModelOpt mixed precision](#modelopt-mixed-precision) |
+| `--effective-bits` | `modelopt` only: average weight bits, 8 (every conv/linear INT8) to 16 (all float), default 8.5 |
 | `--exclude-k` | measure the SQNR of every quantized activation tensor of the `k=0` model on 16 calibration images (saved as `<int8 file>_sqnr.csv`) and keep the ops around the k worst tensors in float |
 
 Per checkpoint (from `save_ckpt=true` runs):
@@ -113,8 +116,8 @@ Per checkpoint (from `save_ckpt=true` runs):
 
 | column | meaning |
 |---|---|
-| `quant_config`, `calib_method`, `calib_percentile`, `quant_ops`, `calib_n`, `calib_seed`, `exclude_k` | the config (`calib_seed` empty = checkpoint seed) |
-| `excluded_nodes` | `;`-joined ONNX node names kept in float (`exclude_k > 0`) |
+| `quant_config`, `quant_engine`, `effective_bits`, `calib_method`, `calib_percentile`, `quant_ops`, `calib_n`, `calib_seed`, `exclude_k` | the config (`calib_seed` empty = checkpoint seed) |
+| `excluded_nodes` | `;`-joined ONNX node names kept in float (`exclude_k > 0`); for `modelopt`, the PyTorch conv/linear layers the search kept in float |
 | `top1_test_torch` | test top-1 logged by the training run (PyTorch) |
 | `top1_val_fp32`, `top1_val_int8` | val top-1 of the FP32 and INT8 ONNX models, for choosing a config |
 | `top1_test_fp32`, `top1_test_int8` | test top-1 of the FP32 and INT8 ONNX models. FP32 should match `top1_test_torch` |
@@ -127,6 +130,17 @@ Per checkpoint (from `save_ckpt=true` runs):
 A failure at any stage, including an unreadable checkpoint (`load failed`), is logged and recorded in `status`, and the next checkpoint continues. Re-running skips (checkpoint, `quant_config`) pairs with an `ok` row and retries failed ones; another config adds new rows next to the old ones. A `quant.csv` written before the config columns existed is rewritten in the new schema on the next run (its rows keep `all` ops, no exclusion, checkpoint-seed draws). `quantize.read_quant` keeps the last row per quantization. `analysis.quant_table(read_quant(path))` gives mean ± std over seeds per backbone, init, label fraction, bands, image size and config. Images are prepared and scored one batch at a time, so memory stays bounded at 224 px and 13 bands.
 
 INT8 CPU latency shows ONNX Runtime's INT8 kernels on this CPU, not Jetson speed. The INT8 model is the input for TensorRT on the device (roadmap #16).
+
+### ModelOpt mixed precision
+
+`--engine modelopt` (install `nvidia-modelopt`, e.g. `pip install -e .[modelopt]`; runs on CUDA when available) replaces step 2 with [NVIDIA ModelOpt](https://github.com/NVIDIA/Model-Optimizer)'s `auto_quantize`, so no manual sensitivity check is needed. Named `mtq_b<effective_bits>_n<calib_n>_s<calib_seed>`, e.g. `mtq_b8.5_n256_s0`.
+
+1. BatchNorm is folded into the preceding conv (`torch.fx`), as TensorRT does, so weight scales see the deployed weights.
+2. Every conv/linear gets one of two candidates: INT8 (`INT8_DEFAULT_CFG`: symmetric per-channel weights, per-tensor inputs, max calibration on the calibration images) or float. Only these, because Jetson Orin (Ampere) runs INT8 and FP16 but has no FP8.
+3. Sensitivity per layer = gradient-based score (cross-entropy on the calibration images and their labels, train split only). Layers stay in float, most sensitive first, until the weights average `--effective-bits` (float counted as 16 bits).
+4. The fake-quantized model is exported to QDQ ONNX (`onnx/<hash>_int8_<config>.onnx`, TorchScript exporter, opset 17, dynamic batch) and scored like the ORT model. Weights are stored as float + Q/DQ in the file, so `int8_MB` ≈ `fp32_MB`; TensorRT stores them in INT8.
+
+On the Orin, build with explicit quantization and FP16 for the float layers: `trtexec --onnx=<file> --int8 --fp16 --saveEngine=<file>.engine`. Effective bits measure weight size, not latency: compare `trtexec` latency on the device before keeping a config.
 
 ## INT8 quantization ablation
 
