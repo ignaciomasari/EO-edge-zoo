@@ -23,5 +23,5 @@ exclude_k: [1, 3]        # keep the ops around the k lowest-SQNR activation tens
 calib_seeds: [1, 2]      # other calibration draws (seed 0 is the baseline's), on the baseline and the final config
 threads: 1               # ORT threads for the CPU latency measurement
 latency_iters: 20        # 0 skips latency
-device: cpu              # cpu | cuda: where ORT calibrates and scores val/test (cuda needs onnxruntime-gpu); latency stays CPU
+device: cuda              # cpu | cuda: where ORT calibrates and scores val/test (cuda needs onnxruntime-gpu); latency stays CPU
 calib_batch: 16          # calibration images per ORT run; more is faster but holds all their activations at once
