@@ -251,6 +251,17 @@ def test_unknown_or_unavailable_device_is_refused_before_any_job(checkpoint_dir,
     assert not (out_dir / "quant.csv").exists()
 
 
+def test_cuda_listed_but_not_loadable_is_refused(monkeypatch):
+    import onnxruntime as ort
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(ort, "preload_dlls", lambda: None, raising=False)
+    quantize._check_cuda_loads.cache_clear()
+    with pytest.raises(RuntimeError, match="could not load"):  # this CPU-only ORT falls back to CPU, like missing libs
+        quantize.ort_providers("cuda")
+    quantize._check_cuda_loads.cache_clear()
+
+
 def test_calibration_batch_size_leaves_minmax_ranges_unchanged(tmp_path):
     fp32, calib = toy_onnx(tmp_path)
     scales = lambda path: {i.name: onnx.numpy_helper.to_array(i) for i in onnx.load(path).graph.initializer

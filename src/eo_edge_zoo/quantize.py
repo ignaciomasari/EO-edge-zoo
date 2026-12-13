@@ -20,6 +20,7 @@ preceding conv first, so weight scales see the deployed weights. The Q/DQ model 
 explicit quantization (INT8 + FP16 fallback, which Jetson Orin supports; it has no FP8) and scored like the ORT one.
 """
 import argparse
+import functools
 import glob
 import logging
 import math
@@ -166,7 +167,29 @@ def ort_providers(device: str = "cpu") -> list:
 
     if "CUDAExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError("device cuda needs onnxruntime-gpu: CUDAExecutionProvider is not available")
-    return [("CUDAExecutionProvider", {"use_tf32": 0}), "CPUExecutionProvider"]
+    providers = [("CUDAExecutionProvider", {"use_tf32": 0}), "CPUExecutionProvider"]
+    _check_cuda_loads(tuple(map(str, providers)))
+    return providers
+
+
+@functools.cache
+def _check_cuda_loads(_key: tuple[str, ...]) -> None:
+    """Loads the CUDA and cuDNN libraries that pip installed (onnxruntime-gpu[cuda,cudnn]) and checks that a session
+    really runs on CUDA. A listed CUDAExecutionProvider whose libraries are missing only logs an error and runs on CPU."""
+    import onnx
+    import onnxruntime as ort
+
+    if hasattr(ort, "preload_dlls"):  # ORT >= 1.21
+        ort.preload_dlls()
+    graph = onnx.helper.make_graph([onnx.helper.make_node("Identity", ["x"], ["y"])], "probe",
+                                   [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1])],
+                                   [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1])])
+    probe = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 17)])
+    session = ort.InferenceSession(probe.SerializeToString(),
+                                   providers=[("CUDAExecutionProvider", {"use_tf32": 0}), "CPUExecutionProvider"])
+    if "CUDAExecutionProvider" not in session.get_providers():
+        raise RuntimeError(f"onnxruntime-gpu {ort.__version__} could not load its CUDA/cuDNN libraries (see the ORT "
+                           "error above); install them with: pip install 'onnxruntime-gpu[cuda,cudnn]'")
 
 
 def export_fp32(model: nn.Module, x_example: torch.Tensor, path: str) -> str:
