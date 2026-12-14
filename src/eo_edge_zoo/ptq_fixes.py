@@ -18,9 +18,10 @@ Stages (`python -m eo_edge_zoo.ptq_fixes --stage <stage>`, spec in configs/resne
      weights are left on the grid that ORT uses, so ORT's own weight quantization keeps them unchanged.
    - bc: empirical bias correction. Each layer's bias absorbs the mean output shift its quantized weights cause on
      the calibration images (against the weights before adaround, if adaround ran).
-3. mixed: ModelOpt auto_quantize (quantize.quantize_modelopt) on the best variant and on the unfixed model: per layer
-   INT8 or float under an effective-bits budget. 8 bits = every layer INT8, the reference for ModelOpt's own
-   (max) activation calibration.
+3. mixed: ModelOpt auto_quantize (quantize.quantize_modelopt) on the spec's mixed_variants (default: the best
+   variant and the unfixed model): per layer INT8 or float under an effective-bits budget. 8 bits = every layer
+   INT8, the reference for ModelOpt's own (max) activation calibration. The float layers' names are stored in
+   excluded_nodes; float_layers_table shows which layers they are and their share of the MACs (layer_macs).
 """
 import argparse
 import logging
@@ -90,6 +91,7 @@ class PtqFixSpec:
     device: str = "cpu"
     calib_batch: int = q.CALIB_BS
     adaround: AdaRoundConfig = field(default_factory=AdaRoundConfig)
+    mixed_variants: list[str] | None = None  # variants the mixed stage runs on; None: none and the best variant
 
     @classmethod
     def load(cls, path: str) -> "PtqFixSpec":
@@ -108,7 +110,8 @@ class PtqFixSpec:
                    raw.get("backbone", "resnet50"), raw.get("target_init", "imagenet_rgb"),
                    QuantConfig.from_calib(quant.pop("calib"), **quant), [canonical(v) for v in raw["variants"]],
                    [float(bits) for bits in raw.get("effective_bits") or []], raw.get("device", "cpu"),
-                   raw.get("calib_batch", q.CALIB_BS), AdaRoundConfig(**ada))
+                   raw.get("calib_batch", q.CALIB_BS), AdaRoundConfig(**ada),
+                   [canonical(v) for v in raw["mixed_variants"]] if raw.get("mixed_variants") else None)
         if spec.quant.engine != "ort" or spec.quant.exclude_k:
             raise ValueError("quant must be an ORT config with exclude_k 0")
         return spec
@@ -657,7 +660,7 @@ class Runner:
         if stage == "fixes":
             jobs = [(path, variant, None) for variant in spec.variants for path in self.ckpts]
         elif stage == "mixed":
-            variants = list(dict.fromkeys(["none", self.best_variant()]))
+            variants = spec.mixed_variants or list(dict.fromkeys(["none", self.best_variant()]))
             log.info("mixed: ModelOpt on %s", " and ".join(variants))
             jobs = [(path, variant, qcfg) for variant in variants for qcfg in spec.mixed_configs()
                     for path in self.ckpts]
@@ -757,25 +760,76 @@ def ladder_table(frame: pd.DataFrame, steps: Sequence[str], quant_config: str,
     return pd.DataFrame(rows).set_index(["init", "step"]) if rows else pd.DataFrame()
 
 
-def mixed_table(frame: pd.DataFrame, spec: PtqFixSpec, metric: str = "top1_test_int8") -> pd.DataFrame:
+def _float_names(excluded: pd.Series) -> pd.Series:
+    return excluded.fillna("").map(lambda s: [n for n in s.split(";") if n])
+
+
+def mixed_table(frame: pd.DataFrame, spec: PtqFixSpec, metric: str = "top1_test_int8",
+                macs: pd.Series | None = None) -> pd.DataFrame:
     """Per init, variant and quantization: the ORT config of the fixes stage next to every ModelOpt budget, with the
-    share of conv/linear layers ModelOpt kept in float."""
+    number of conv/linear layers ModelOpt kept in float and, given macs (layer_macs), their share of the MACs."""
     names = [spec.quant.name, *(c.name for c in spec.mixed_configs())]
     ok = frame[(frame.status == "ok") & frame.quant_config.isin(names)]
     ok = ok[ok.variant.isin(ok.loc[ok.quant_config != spec.quant.name, "variant"].unique())]
     rows = []
     for (init, variant, name), d in ok.groupby(["init", "variant", "quant_config"]):
-        floats = d.excluded_nodes.fillna("").map(lambda s: len([n for n in s.split(";") if n]))
-        rows.append({"init": init, "variant": variant, "quant": name,
-                     "INT8 %": _fmt(100 * d[metric].mean(), 100 * d[metric].std()),
-                     "drop pp": round(d.int8_drop_pp.mean(), 2), "float layers": round(floats.mean(), 1),
-                     "n": len(d)})
+        names_per_run = _float_names(d.excluded_nodes)
+        row = {"init": init, "variant": variant, "quant": name,
+               "INT8 %": _fmt(100 * d[metric].mean(), 100 * d[metric].std()),
+               "drop pp": round(d.int8_drop_pp.mean(), 2), "float layers": round(names_per_run.map(len).mean(), 1)}
+        if macs is not None:
+            share = names_per_run.map(lambda names: 100 * macs.reindex(names).fillna(0).sum() / macs.sum())
+            row["float MACs %"] = round(share.mean(), 1)
+        rows.append(row | {"n": len(d)})
     order = {name: i for i, name in enumerate(names)}
     d = pd.DataFrame(rows)
     if d.empty:
         return d
     return d.sort_values(["init", "variant", "quant"], key=lambda s: s.map(order) if s.name == "quant" else s) \
         .set_index(["init", "variant", "quant"])
+
+
+def layer_macs(model: nn.Module, x: torch.Tensor) -> pd.Series:
+    """MACs of every conv/linear for one input image x (shape 1 x C x H x W), in execution order, named as
+    quantize_modelopt names its float layers (the BN-folded fold of model). The architecture alone sets them, so one
+    checkpoint per backbone is enough."""
+    model = q.fold_batchnorm(folded(model)).eval()
+    macs, hooks = {}, []
+    for name, layer in _layers(model):
+        def hook(module, args, out, name=name):  # per output element: one weight row (in/groups x kh x kw)
+            macs[name] = out[0].numel() * module.weight[0].numel()
+        hooks.append(layer.register_forward_hook(hook))
+    try:
+        with torch.no_grad():
+            model(x[:1])
+    finally:
+        for handle in hooks:
+            handle.remove()
+    return pd.Series(macs, name="macs", dtype=float)
+
+
+def float_layers_table(frame: pd.DataFrame, spec: PtqFixSpec, macs: pd.Series, init: str | None = None,
+                       variant: str = "none") -> pd.DataFrame:
+    """Layers ModelOpt kept in float for one init and variant (default: spec.target_init, unfixed), in execution
+    order: per budget, in how many seeds the layer was float ("2/3"), and the layer's share of the model's MACs."""
+    init = init or spec.target_init
+    names = [c.name for c in spec.mixed_configs()]
+    ok = frame[(frame.status == "ok") & (frame.init == init) & (frame.variant == variant)
+               & frame.quant_config.isin(names)]
+    columns = {}
+    for name in names:
+        d = ok[ok.quant_config == name]
+        if len(d):
+            counts = pd.Series([n for run in _float_names(d.excluded_nodes) for n in run]).value_counts()
+            columns[name] = counts.astype(str) + f"/{len(d)}"
+    if not columns:
+        return pd.DataFrame()
+    table = pd.DataFrame(columns)
+    order = [n for n in macs.index if n in table.index] + [n for n in table.index if n not in macs.index]
+    table = table.reindex(order).fillna("")
+    table.insert(0, "MACs %", (100 * macs.reindex(order) / macs.sum()).round(2))
+    table.index.name = "layer"
+    return table
 
 
 def main(argv: Sequence[str] | None = None) -> pd.DataFrame:

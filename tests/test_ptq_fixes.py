@@ -147,3 +147,18 @@ def test_mixed_stage_runs_modelopt_on_none_and_the_best_variant(checkpoint_dir, 
     assert set(mixed.variant) == {"none", runner.best_variant()}
     assert set(mixed.quant_config) == {c.name for c in spec.mixed_configs()}
     assert not pf.mixed_table(frame, spec).empty
+
+    # float layer names are the names layer_macs gives, so their MACs share can be looked up
+    ckpt = pf.load_checkpoint(runner.ckpts[0])
+    macs = pf.layer_macs(ckpt.model, pf._calib(data, ckpt, spec.quant)[:1])
+    assert (macs > 0).all() and len(macs) == len(pf._layers(ckpt.model))
+    floats = mixed[mixed.quant_config == "mtq_b12_n16_s0"].excluded_nodes.str.split(";").explode()
+    assert floats.notna().all() and set(floats) <= set(macs.index)
+    assert "float MACs %" in pf.mixed_table(frame, spec, macs=macs).columns
+    table = pf.float_layers_table(frame, spec, macs, init="s2_ssl")
+    assert list(table.columns[:1]) == ["MACs %"] and set(table.index) == set(floats)
+
+
+def test_mixed_variants_in_the_spec_replace_the_default():
+    spec = pf.PtqFixSpec.load(pf.os.path.join(pf.os.path.dirname(__file__), "..", "configs", "resnet_ptq_fixes.yaml"))
+    assert spec.mixed_variants == ["none"] and 8.1 in spec.effective_bits

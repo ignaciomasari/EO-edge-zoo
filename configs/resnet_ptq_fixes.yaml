@@ -21,8 +21,12 @@ adaround:
   lr: 0.001
   warmup: 0.2
   beta: [20, 2]
-# Stage mixed: ModelOpt auto_quantize on the best variant (val, target_init) and on none. 8 = every layer INT8
-# (ModelOpt's own max calibration, the reference); more bits = more layers kept in float.
-effective_bits: [8.0, 8.5, 9.0]
+# Stage mixed: ModelOpt auto_quantize. 8 = every layer INT8 (ModelOpt's own max calibration, the reference); more
+# bits = more layers kept in float. 8.5 already recovered FP32 on imagenet_rgb, with 23 float layers; the low budgets
+# look for the smallest float set that still does.
+effective_bits: [8.0, 8.1, 8.2, 8.3, 8.5, 9.0]
+# Variants the mixed stage runs on; null: none and the best variant of stage fixes (val, target_init). cle+bc only
+# lowered ModelOpt's accuracy at 8.5 and 9 bits (its FP32 is 0.2 pp lower), so the low budgets run on none only.
+mixed_variants: [none]
 device: cuda      # cpu | cuda: fixes, calibration and scoring (cuda needs onnxruntime-gpu[cuda,cudnn])
 calib_batch: 16
