@@ -30,3 +30,13 @@ effective_bits: [8.0, 8.1, 8.2, 8.3, 8.5, 9.0]
 mixed_variants: [none]
 device: cuda      # cpu | cuda: fixes, calibration and scoring (cuda needs onnxruntime-gpu[cuda,cudnn])
 calib_batch: 16
+# Stage exclude: the unfixed model quantized by ORT with quant above, keeping each set's conv/linear layers in float.
+# Nested sets taken from ModelOpt at 8.1 bits (99.0 %, stem + layer1 + layer2.0.conv1 + fc in float, 17.6 % of the
+# MACs), to find the smallest set that recovers FP32 with ORT's percentile calibration. Names are the BN-folded
+# model's module names (as in float_layers_table), shell-style wildcards allowed; set names become part of
+# quant_config, so letters, digits, ".", "_" and "-" only.
+exclude_sets:
+  stem: [conv1]
+  stem_l1.0: [conv1, "layer1.0.*"]
+  stem_l1: [conv1, "layer1.*"]
+  stem_l1_l2.0.conv1: [conv1, "layer1.*", layer2.0.conv1]

@@ -22,8 +22,12 @@ Stages (`python -m eo_edge_zoo.ptq_fixes --stage <stage>`, spec in configs/resne
    variant and the unfixed model): per layer INT8 or float under an effective-bits budget. 8 bits = every layer
    INT8, the reference for ModelOpt's own (max) activation calibration. The float layers' names are stored in
    excluded_nodes; float_layers_table shows which layers they are and their share of the MACs (layer_macs).
+4. exclude: the unfixed model quantized with spec.quant by ORT, with named sets of conv/linear layers kept in float
+   (nodes_to_exclude), to find the smallest float set that recovers FP32 with ORT's better calibration. The sets
+   come from the layers ModelOpt chose; exclude_table compares them.
 """
 import argparse
+import fnmatch
 import logging
 import math
 import operator
@@ -51,7 +55,7 @@ from .results import append_csv
 from .tasks import get_task
 
 log = logging.getLogger("eo_edge_zoo.ptq_fixes")  # not __name__: "__main__" under `python -m`
-STAGES = ["diagnose", "fixes", "mixed"]
+STAGES = ["diagnose", "fixes", "mixed", "exclude"]
 FIXES = ("cle", "adaround", "bc")  # also the order they are applied in
 DIAG_MODES = ("float", "weights", "activations", "both")
 QMAX = 127  # symmetric INT8 as ORT and TensorRT use it: [-127, 127], scale = max|x| / 127
@@ -92,6 +96,7 @@ class PtqFixSpec:
     calib_batch: int = q.CALIB_BS
     adaround: AdaRoundConfig = field(default_factory=AdaRoundConfig)
     mixed_variants: list[str] | None = None  # variants the mixed stage runs on; None: none and the best variant
+    exclude_sets: dict[str, list[str]] = field(default_factory=dict)  # stage exclude: set name -> layer patterns
 
     @classmethod
     def load(cls, path: str) -> "PtqFixSpec":
@@ -111,7 +116,11 @@ class PtqFixSpec:
                    QuantConfig.from_calib(quant.pop("calib"), **quant), [canonical(v) for v in raw["variants"]],
                    [float(bits) for bits in raw.get("effective_bits") or []], raw.get("device", "cpu"),
                    raw.get("calib_batch", q.CALIB_BS), AdaRoundConfig(**ada),
-                   [canonical(v) for v in raw["mixed_variants"]] if raw.get("mixed_variants") else None)
+                   [canonical(v) for v in raw["mixed_variants"]] if raw.get("mixed_variants") else None,
+                   {str(name): [str(p) for p in patterns] for name, patterns in (raw.get("exclude_sets") or {}).items()})
+        bad = [name for name in spec.exclude_sets if not re.fullmatch(r"[A-Za-z0-9._-]+", name)]
+        if bad:
+            raise ValueError(f"exclude set names may only use letters, digits, '.', '_' and '-': {bad}")
         if spec.quant.engine != "ort" or spec.quant.exclude_k:
             raise ValueError("quant must be an ORT config with exclude_k 0")
         return spec
@@ -123,6 +132,10 @@ class PtqFixSpec:
     @property
     def fixes_csv(self) -> str:
         return os.path.join(self.out_dir, "ptq_fixes.csv")
+
+    def exclude_name(self, set_name: str) -> str:
+        """quant_config of an exclude-stage row: spec.quant's name and the set's."""
+        return f"{self.quant.name}_x-{set_name}"
 
     def mixed_configs(self) -> list[QuantConfig]:
         return [QuantConfig(engine="modelopt", effective_bits=bits, calib_n=self.quant.calib_n,
@@ -553,14 +566,44 @@ def fixed_model(ckpt: Checkpoint, variant: str, calib: torch.Tensor, onnx_dir: s
     return model, seconds
 
 
-def fix_checkpoint(path: str, variant: str, data: Data, spec: PtqFixSpec, qcfg: QuantConfig | None = None) -> dict:
+def match_layers(patterns: Sequence[str], layers: Sequence[str]) -> list[str]:
+    """Layer names matching any of the shell-style patterns, in the order of layers; a pattern that matches nothing
+    raises, so a typo cannot silently keep fewer layers in float."""
+    unmatched = [p for p in patterns if not fnmatch.filter(layers, p)]
+    if unmatched:
+        raise ValueError(f"no conv/linear layer matches {unmatched}")
+    return [name for name in layers if any(fnmatch.fnmatchcase(name, p) for p in patterns)]
+
+
+def onnx_nodes_for(onnx_path: str, layers: Sequence[str]) -> list[str]:
+    """Names of the Conv/Gemm/MatMul nodes of an exported model that use the weights of the given conv/linear
+    modules (the export names each weight initializer <module>.weight); raises if a layer has no node."""
+    import onnx
+
+    by_weight = {name + ".weight": name for name in layers}
+    found = {}
+    for node in onnx.load(onnx_path, load_external_data=False).graph.node:
+        if node.op_type in ("Conv", "Gemm", "MatMul"):
+            for name in node.input[1:2]:
+                if name in by_weight:
+                    found[by_weight[name]] = node.name
+    missing = [name for name in layers if name not in found]
+    if missing:
+        raise ValueError(f"no ONNX node uses the weights of {missing}")
+    return [found[name] for name in layers]
+
+
+def fix_checkpoint(path: str, variant: str, data: Data, spec: PtqFixSpec, qcfg: QuantConfig | None = None,
+                   exclude: str | None = None) -> dict:
     """FIX_COLS row for one checkpoint, variant and quantization (spec.quant if qcfg is None; a modelopt qcfg runs
-    quantize_modelopt on the fixed model). *_ref = the original model's FP32 ONNX (shared with the ablation),
-    *_fp32 = the fixed model before quantization, int8_drop_pp and int8_agree are against the reference. Never
-    raises."""
+    quantize_modelopt on the fixed model). exclude names one of spec.exclude_sets: its layers stay in float in the
+    ORT quantization (quant_config spec.exclude_name(exclude), layer names in excluded_nodes). *_ref = the original
+    model's FP32 ONNX (shared with the ablation), *_fp32 = the fixed model before quantization, int8_drop_pp and
+    int8_agree are against the reference. Never raises."""
     qcfg = qcfg or spec.quant
+    qname = spec.exclude_name(exclude) if exclude else qcfg.name
     row = dict.fromkeys(FIX_COLS, math.nan) | dict(config_hash=os.path.basename(path)[:-3], variant=variant,
-                                                   quant_config=qcfg.name, ort_device=spec.device)
+                                                   quant_config=qname, ort_device=spec.device)
     stage = "load"
     try:
         ckpt = load_checkpoint(path)
@@ -587,14 +630,20 @@ def fix_checkpoint(path: str, variant: str, data: Data, spec: PtqFixSpec, qcfg: 
         preds_fp32 = q._fp32_predictions(fp32_path, data, ckpt, spec.device)
         row.update(top1_val_fp32=score(preds_fp32, "val"), top1_test_fp32=score(preds_fp32, "test"))
         stage = "quantize"
-        int8_path = f"{stem}_int8_{qcfg.name}.onnx"
+        int8_path = f"{stem}_int8_{qname}.onnx"
+        nodes = []
+        if exclude:
+            layers = match_layers(spec.exclude_sets[exclude], [name for name, _ in _layers(model)])
+            nodes = onnx_nodes_for(fp32_path, layers)
+            row["excluded_nodes"] = ";".join(layers)
         if qcfg.engine == "modelopt":
             labels = data["train"][1][q.calib_idx(data, qcfg.calib_n, qcfg.calib_seed or 0)]
             row["excluded_nodes"] = ";".join(q.quantize_modelopt(model, calib.numpy(), labels, int8_path,
                                                                  qcfg.effective_bits))
         else:
             q.quantize_int8(fp32_path, int8_path, calib.numpy(), qcfg.method, spec.calib_batch,
-                            percentile=qcfg.percentile, op_types=qcfg.op_types, device=spec.device)
+                            percentile=qcfg.percentile, op_types=qcfg.op_types, nodes_to_exclude=nodes,
+                            device=spec.device)
         stage = "int8 eval"
         preds = {split: q.predict(int8_path, q._prepped(data[split][0], ckpt), device=spec.device)
                  for split in ("val", "test")}
@@ -603,7 +652,7 @@ def fix_checkpoint(path: str, variant: str, data: Data, spec: PtqFixSpec, qcfg: 
         row["int8_drop_pp"] = 100 * (row["top1_test_ref"] - row["top1_test_int8"])
         row["status"] = "ok"
     except Exception as error:
-        _error(row, stage, error, f"{os.path.basename(path)} {variant} {qcfg.name}")
+        _error(row, stage, error, f"{os.path.basename(path)} {variant} {qname}")
     return row
 
 
@@ -658,23 +707,27 @@ class Runner:
                                                                            spec.device)).reindex(columns=DIAG_COLS))
             return self.diag()
         if stage == "fixes":
-            jobs = [(path, variant, None) for variant in spec.variants for path in self.ckpts]
+            jobs = [(path, variant, None, None) for variant in spec.variants for path in self.ckpts]
         elif stage == "mixed":
             variants = spec.mixed_variants or list(dict.fromkeys(["none", self.best_variant()]))
             log.info("mixed: ModelOpt on %s", " and ".join(variants))
-            jobs = [(path, variant, qcfg) for variant in variants for qcfg in spec.mixed_configs()
+            jobs = [(path, variant, qcfg, None) for variant in variants for qcfg in spec.mixed_configs()
                     for path in self.ckpts]
+        elif stage == "exclude":
+            if not spec.exclude_sets:
+                raise ValueError("stage exclude needs exclude_sets in the spec")
+            jobs = [(path, "none", None, name) for name in spec.exclude_sets for path in self.ckpts]
         else:
             raise ValueError(f"stage must be one of {STAGES}")
         q.ort_providers(spec.device)
         frame = self.fixes()
         done = set(map(tuple, frame.loc[frame.status == "ok", FIX_KEY].values.tolist()))
-        todo = [(p, v, c) for p, v, c in jobs if (os.path.basename(p)[:-3], v, (c or spec.quant).name) not in done]
+        qname = lambda c, x: spec.exclude_name(x) if x else (c or spec.quant).name
+        todo = [(p, v, c, x) for p, v, c, x in jobs if (os.path.basename(p)[:-3], v, qname(c, x)) not in done]
         log.info("%s: %d runs, %d to do -> %s (ORT on %s)", stage, len(jobs), len(todo), spec.fixes_csv, spec.device)
-        for number, (path, variant, qcfg) in enumerate(todo, 1):
-            log.info("[%d/%d] %s %s %s ...", number, len(todo), os.path.basename(path), variant,
-                     (qcfg or spec.quant).name)
-            row = fix_checkpoint(path, variant, self.data(), spec, qcfg)
+        for number, (path, variant, qcfg, exclude) in enumerate(todo, 1):
+            log.info("[%d/%d] %s %s %s ...", number, len(todo), os.path.basename(path), variant, qname(qcfg, exclude))
+            row = fix_checkpoint(path, variant, self.data(), spec, qcfg, exclude)
             append_csv(spec.fixes_csv, pd.DataFrame([row]).reindex(columns=FIX_COLS))
             log.info("[%d/%d] %s %s seed=%s %s %s: test ref %.4f fp32 %.4f -> int8 %.4f (%s)", number, len(todo),
                      row["backbone"], row["init"], row["seed"], variant, row["quant_config"], row["top1_test_ref"],
@@ -830,6 +883,30 @@ def float_layers_table(frame: pd.DataFrame, spec: PtqFixSpec, macs: pd.Series, i
     table.insert(0, "MACs %", (100 * macs.reindex(order) / macs.sum()).round(2))
     table.index.name = "layer"
     return table
+
+
+def exclude_table(frame: pd.DataFrame, spec: PtqFixSpec, macs: pd.Series | None = None,
+                  metric: str = "top1_test_int8") -> pd.DataFrame:
+    """Per init: the unfixed model with spec.quant and nothing in float, then each exclude set (spec order), with
+    the number of float layers and, given macs (layer_macs), their share of the MACs."""
+    names = {spec.quant.name: "(none)"} | {spec.exclude_name(n): n for n in spec.exclude_sets}
+    ok = frame[(frame.status == "ok") & (frame.variant == "none") & frame.quant_config.isin(names)]
+    rows = []
+    for (init, qname), d in ok.groupby(["init", "quant_config"]):
+        layers = _float_names(d.excluded_nodes)
+        row = {"init": init, "float set": names[qname],
+               "INT8 %": _fmt(100 * d[metric].mean(), 100 * d[metric].std()),
+               "drop pp": round(d.int8_drop_pp.mean(), 2), "float layers": round(layers.map(len).mean(), 1)}
+        if macs is not None:
+            row["float MACs %"] = round(layers.map(lambda n: 100 * macs.reindex(n).fillna(0).sum() / macs.sum())
+                                        .mean(), 1)
+        rows.append(row | {"n": len(d)})
+    d = pd.DataFrame(rows)
+    if d.empty:
+        return d
+    order = {name: i for i, name in enumerate(names.values())}
+    return d.sort_values(["init", "float set"], key=lambda s: s.map(order) if s.name == "float set" else s) \
+        .set_index(["init", "float set"])
 
 
 def main(argv: Sequence[str] | None = None) -> pd.DataFrame:

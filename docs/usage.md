@@ -162,14 +162,15 @@ for s in factorial calib_n exclude leave_one_out calib_seed; do python -u -m eo_
 ### PTQ fixes for ResNet-50 imagenet_rgb
 
 ```bash
-for s in diagnose fixes mixed; do python -u -m eo_edge_zoo.ptq_fixes --stage $s || break; done
+for s in diagnose fixes mixed exclude; do python -u -m eo_edge_zoo.ptq_fixes --stage $s || break; done
 ```
 
 `configs/resnet_ptq_fixes.yaml` + `eo_edge_zoo.ptq_fixes`, analysed in `notebooks/resnet_ptq_fixes.ipynb`. It is the follow-up for the one pair the ablation left above 1 pp. Every ResNet-50 checkpoint runs, with s2_ssl as the control.
 
 1. `diagnose`: fake quantization in PyTorch, with the same scheme as the ORT config. Only weights, only activations, or both are quantized, to see which side loses the accuracy. Rows go to `ptq_fixes_diag.csv`.
 2. `fixes`: variants made of `cle` (cross-layer equalization), `adaround` (learned rounding) and `bc` (empirical bias correction), always applied in that order to the BN-folded model. Each is exported to ONNX and quantized and scored by the ablation's ORT path. Rows go to `ptq_fixes.csv`, keyed by (`config_hash`, `variant`, `quant_config`). Fixed models are cached as `onnx/<hash>_<variant>_fixed.pt`.
-3. `mixed`: ModelOpt `auto_quantize` at each `effective_bits`, on the best variant (val, `target_init`) and on `none`.
+3. `mixed`: ModelOpt `auto_quantize` at each `effective_bits`, on `mixed_variants` (default: the best variant by val on `target_init`, and `none`). The float layers' names go to `excluded_nodes`.
+4. `exclude`: the unfixed model quantized by ORT with `quant`, keeping each of `exclude_sets` (named lists of layer names, shell wildcards allowed) in float. Rows have `quant_config` `<quant>_x-<set>`.
 
 ## Experiment tracking (W&B, optional)
 

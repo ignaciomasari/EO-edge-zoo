@@ -162,3 +162,36 @@ def test_mixed_stage_runs_modelopt_on_none_and_the_best_variant(checkpoint_dir, 
 def test_mixed_variants_in_the_spec_replace_the_default():
     spec = pf.PtqFixSpec.load(pf.os.path.join(pf.os.path.dirname(__file__), "..", "configs", "resnet_ptq_fixes.yaml"))
     assert spec.mixed_variants == ["none"] and 8.1 in spec.effective_bits
+
+
+def test_layer_patterns_must_match():
+    layers = ["conv1", "layer1.0.conv1", "layer1.0.conv2", "layer1.1.conv1", "fc"]
+    assert pf.match_layers(["layer1.0.*", "conv1"], layers) == ["conv1", "layer1.0.conv1", "layer1.0.conv2"]
+    with pytest.raises(ValueError, match="layer9"):
+        pf.match_layers(["conv1", "layer9.*"], layers)
+
+
+def test_exclude_stage_keeps_the_named_layers_in_float(checkpoint_dir, tmp_path):  # noqa: F811
+    import glob
+
+    import onnx
+
+    out_dir, data, _ = checkpoint_dir
+    spec = pf.PtqFixSpec(str(out_dir / "ckpt"), str(tmp_path), str(tmp_path / "onnx"), "resnet50", "s2_ssl",
+                         QuantConfig("percentile", percentile=99.9, calib_n=16, calib_seed=0), ["none"], [],
+                         exclude_sets={"stem": ["conv1"], "stem_l1.0": ["conv1", "layer1.0.*"]})
+    runner = pf.Runner(spec)
+    runner._data = data
+    frame = runner.run("exclude")
+    rows = frame[frame.quant_config.str.contains("_x-")]
+    assert (rows.status == "ok").all(), rows.status.tolist()
+    assert set(rows.quant_config) == {spec.exclude_name("stem"), spec.exclude_name("stem_l1.0")}
+    assert set(rows[rows.quant_config == spec.exclude_name("stem")].excluded_nodes) == {"conv1"}
+    # in the INT8 model the stem conv reads its float weight directly; every other conv reads a dequantized one
+    path = next(p for p in glob.glob(str(tmp_path / "onnx" / "*_int8_*_x-stem.onnx")))
+    convs = {n.input[1]: n for n in onnx.load(path).graph.node if n.op_type == "Conv"}
+    assert "conv1.weight" in convs
+    assert not any(name.endswith(".weight") for name in convs if name != "conv1.weight")
+    assert runner.run("exclude") is not None  # resumes: nothing left to do
+    table = pf.exclude_table(runner.fixes(), spec)
+    assert list(table.loc["s2_ssl"].index) == ["stem", "stem_l1.0"]  # no "(none)" row: the fixes stage did not run
