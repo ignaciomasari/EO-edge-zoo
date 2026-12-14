@@ -159,6 +159,18 @@ for s in factorial calib_n exclude leave_one_out calib_seed; do python -u -m eo_
 
 "Best" = highest mean **val** INT8 top-1 over the backbone's checkpoints (both inits pooled); test is only reported. `quant_ablation.pair_best_table` shows, per (backbone, init), what choosing per init instead would have given on val and test. A stage refuses to start until every quantization of the earlier stages has a row. Results go to `quant_ablation.csv` next to `ckpt/` (same columns as `quant.csv`), ONNX files to the shared `onnx/` directory.
 
+### PTQ fixes for ResNet-50 imagenet_rgb
+
+```bash
+for s in diagnose fixes mixed; do python -u -m eo_edge_zoo.ptq_fixes --stage $s || break; done
+```
+
+`configs/resnet_ptq_fixes.yaml` + `eo_edge_zoo.ptq_fixes`, analysed in `notebooks/resnet_ptq_fixes.ipynb`. It is the follow-up for the one pair the ablation left above 1 pp. Every ResNet-50 checkpoint runs, with s2_ssl as the control.
+
+1. `diagnose`: fake quantization in PyTorch, with the same scheme as the ORT config. Only weights, only activations, or both are quantized, to see which side loses the accuracy. Rows go to `ptq_fixes_diag.csv`.
+2. `fixes`: variants made of `cle` (cross-layer equalization), `adaround` (learned rounding) and `bc` (empirical bias correction), always applied in that order to the BN-folded model. Each is exported to ONNX and quantized and scored by the ablation's ORT path. Rows go to `ptq_fixes.csv`, keyed by (`config_hash`, `variant`, `quant_config`). Fixed models are cached as `onnx/<hash>_<variant>_fixed.pt`.
+3. `mixed`: ModelOpt `auto_quantize` at each `effective_bits`, on the best variant (val, `target_init`) and on `none`.
+
 ## Experiment tracking (W&B, optional)
 
 `results.csv` is the source of truth: resume, tuning and analysis read only it. With `wandb=true`, each run is also mirrored to Weights & Biases:

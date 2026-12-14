@@ -1,0 +1,28 @@
+# PTQ fixes for ResNet-50 imagenet_rgb (notebooks/resnet_ptq_fixes.ipynb, eo_edge_zoo.ptq_fixes): the only pair whose
+# INT8 drop stayed above 1 pp in the quantization ablation (95.2 % INT8 vs 99.1 % FP32 with p99.9_all). Every
+# ResNet-50 checkpoint runs (3 imagenet_rgb + 3 s2_ssl as the control); variants are selected on target_init.
+ckpt_dir: null    # null: <bake-off out_dir>/ckpt
+out_dir: null     # null: the folder holding ckpt/ (ptq_fixes_diag.csv, ptq_fixes.csv)
+onnx_dir: null    # null: onnx/ in out_dir, shared with the ablation (original FP32 exports are reused)
+backbone: resnet50
+target_init: imagenet_rgb
+quant:            # ResNet-50's final ablation config, without float layers (they added 0.0 pp)
+  calib: p99.9
+  ops: all
+  calib_n: 256
+  calib_seed: 0
+# Stage fixes. A variant is a "+"-joined set of cle, adaround, bc, applied in that order whatever the spelling.
+# Ladder: none -> cle -> cle+bc -> cle+adaround+bc; each fix alone: cle, bc, adaround.
+variants: [none, cle, bc, adaround, cle+bc, cle+adaround+bc]
+adaround:
+  iters: 2000       # per layer
+  batch_size: 32    # calibration images per step
+  reg: 0.01
+  lr: 0.001
+  warmup: 0.2
+  beta: [20, 2]
+# Stage mixed: ModelOpt auto_quantize on the best variant (val, target_init) and on none. 8 = every layer INT8
+# (ModelOpt's own max calibration, the reference); more bits = more layers kept in float.
+effective_bits: [8.0, 8.5, 9.0]
+device: cuda      # cpu | cuda: fixes, calibration and scoring (cuda needs onnxruntime-gpu[cuda,cudnn])
+calib_batch: 16
